@@ -117,8 +117,10 @@ def refresh_label(hz):
         hz = float(hz)
     except (TypeError, ValueError):
         return ""
+    # Show what the display advertises: 200.01 stays 200.01, so it never
+    # reads as a different mode from a plain 200.
     nearest = round(hz)
-    if abs(hz - nearest) < 0.05:
+    if abs(hz - nearest) < 0.005:
         return "%d Hz" % nearest
     return ("%.2f" % hz).rstrip("0").rstrip(".") + " Hz"
 
@@ -3982,6 +3984,60 @@ def handoff_hyprmoncfg(mode):
     return 0 if not detect_conflicts().get("blocking") else 1
 
 
+def mode_dims(mode_id):
+    parsed = parse_mode(mode_id)
+    if not parsed:
+        return None
+    return parsed["width"], parsed["height"], parsed["refresh"]
+
+
+def advertised_mode_ids(live_mon):
+    return {p["id"] for p in (parse_mode(x) for x in live_mon.get("availableModes") or []) if p}
+
+
+def validate_modes(monitors, live_raw, drm_names=None):
+    """Reject an enabled display whose mode the display does not advertise."""
+    by_name = {m.get("name"): m for m in live_raw or []}
+    errors = []
+    for mon in monitors:
+        if not mon.get("enabled", True) or is_dummy_monitor(mon):
+            continue
+        name = mon.get("name") or ""
+        live = by_name.get(name)
+        mode = mon.get("mode") or "preferred"
+        if not live:
+            # Detect can list a connector DRM sees but Hyprland has not set up.
+            # Turning it on is allowed only at the mode its EDID prefers.
+            if mode != "preferred" or name not in (drm_names if drm_names is not None else drm_connected_names()):
+                errors.append({"monitor": name, "problem": "not connected", "requested": mode})
+            continue
+        if mode == "preferred" or mon.get("mirror"):
+            continue
+        advertised = advertised_mode_ids(live)
+        if not advertised:
+            if mode != current_mode_id(live):
+                errors.append({"monitor": name, "problem": "reports no modes; only its current mode can be kept",
+                               "requested": mode})
+            continue
+        if mode not in advertised:
+            errors.append({"monitor": name, "problem": "mode not advertised by this display",
+                           "requested": mode})
+    return errors
+
+
+def clean_scales_for(monitors):
+    """Round each scale to one Hyprland accepts for that mode, as Omarchy does."""
+    for mon in monitors:
+        dims = mode_dims(mon.get("mode") or "")
+        if not dims or not mon.get("enabled", True):
+            continue
+        try:
+            mon["scale"] = float(hypr_clean_scale(mon.get("scale") or 1, dims[0], dims[1]))
+        except (TypeError, ValueError):
+            pass
+    return monitors
+
+
 def apply(payload, gdk=None, preview=False):
     monitors = payload.get("monitors") if isinstance(payload, dict) else None
     if not isinstance(monitors, list) or not monitors:
@@ -4001,6 +4057,15 @@ def apply(payload, gdk=None, preview=False):
     if not enabled:
         print("apply: refusing to disable every display", file=sys.stderr)
         return 2
+    live_raw = hypr_json(["monitors", "all"])
+    if live_raw is None:
+        print("apply: Hyprland did not answer; nothing was written", file=sys.stderr)
+        return 2
+    bad = validate_modes(monitors, live_raw)
+    if bad:
+        print("apply: a display does not advertise the mode you picked: %s" % json.dumps(bad), file=sys.stderr)
+        return 2
+    clean_scales_for(monitors)
     prev = ""
     if os.path.isfile(MONITORS_LUA):
         with open(MONITORS_LUA, encoding="utf-8") as fh:
