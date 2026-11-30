@@ -3,8 +3,9 @@
 
 Commands:
   state              JSON snapshot of monitors + saved profiles
-  apply [--preview] <json>  write monitors.lua and reload
-  confirm            keep a previewed layout (cancel the 20s revert)
+  apply [--preview] <json>  --preview: try it live (file untouched); else write monitors.lua
+  confirm            keep a previewed layout: write it to monitors.lua
+  watch <txid>       watchdog: revert that preview at its deadline (started by apply)
   revert             restore the layout from before the last preview
   enable <name>      turn a disabled connected output back on
   unmirror           clear mirrors and restore the last saved desk
@@ -66,10 +67,15 @@ CTL_PATH = os.path.abspath(__file__)
 MANAGED_BEGIN = "-- BEGIN im0001gt.screens"
 MANAGED_END = "-- END im0001gt.screens"
 STAMPED_BACKUP_GLOB = "monitors.lua.[0-9]*"
-# Config safety: one lock for every write Screens makes and a manifest of
-# verified backups.
+# Config safety: one lock for every write Screens makes, a manifest of verified
+# backups, and the tolerances used to decide that Hyprland adopted a layout.
 TOGGLES_HYPR_DIR = os.path.expanduser("~/.local/state/omarchy/toggles/hypr")
 OMARCHY_PLUGINS_DIR = os.path.expanduser("~/.config/omarchy/plugins")
+REFRESH_TOLERANCE_HZ = 0.1
+SCALE_TOLERANCE = 0.01
+# About six seconds: a modeset on some GPUs (NVIDIA among them) takes a few.
+VERIFY_ATTEMPTS = 24
+VERIFY_DELAY = 0.25
 WORKSPACE_COUNT = 10
 WORKSPACE_TOTAL_CAP = 99
 WORKSPACES_PER_SCREEN = 10
@@ -860,6 +866,9 @@ def load_store():
             conflict = data.get("lastConflict")
             if isinstance(conflict, dict):
                 store["lastConflict"] = conflict
+            last_tx = data.get("lastTransaction")
+            if isinstance(last_tx, dict):
+                store["lastTransaction"] = last_tx
     except (OSError, json.JSONDecodeError):
         pass
     if "barCare" not in store:
@@ -1511,6 +1520,8 @@ def monitors_lua_needs_rewrite(text):
 
 def try_write_monitors_lua(monitors, placeholder=False, reason="auto"):
     """Background writes (recovery) never raise: no consent or a conflict means skip."""
+    if load_store().get("pendingRevert"):
+        return False  # a preview owns the compositor until Keep or Revert
     try:
         tx = write_monitors_tx(monitors, placeholder=placeholder, reason=reason)
     except SafetyError:
@@ -3519,6 +3530,107 @@ def clean_scales_for(monitors):
     return monitors
 
 
+def compare_applied(monitors, live_raw):
+    """List every way the live layout differs from what was asked for.
+
+    The read-back check after a reload follows ScreenHub's applied_matches
+    (github.com/FlipZ3ro/screenhub, MIT, (c) 2026 oxrapzz / FlipZ3ro), widened
+    to identity and a refresh tolerance for fractional modes.
+    """
+    by_name = {m.get("name"): m for m in live_raw or []}
+    problems = []
+    for mon in monitors:
+        name = mon.get("name") or ""
+        if not name or is_dummy_monitor(mon):
+            continue
+        live = by_name.get(name)
+        if not mon.get("enabled", True):
+            if live and not live.get("disabled") and not is_internal_panel(mon):
+                problems.append({"monitor": name, "field": "enabled", "wanted": False, "got": True})
+            continue
+        if not live:
+            problems.append({"monitor": name, "field": "connected", "wanted": True, "got": False})
+            continue
+        if live.get("disabled"):
+            problems.append({"monitor": name, "field": "enabled", "wanted": True, "got": False})
+            continue
+        want_desc = clean_desc(mon.get("description") or "")
+        got_desc = clean_desc(live.get("description") or "")
+        if want_desc and got_desc and want_desc != got_desc:
+            problems.append({"monitor": name, "field": "identity", "wanted": want_desc, "got": got_desc})
+            continue
+        if mon.get("mirror"):
+            continue
+        dims = mode_dims(mon.get("mode") or "")
+        if dims:
+            w, h, hz = dims
+            if (int(live.get("width") or 0), int(live.get("height") or 0)) != (w, h):
+                problems.append({"monitor": name, "field": "resolution",
+                                 "wanted": "%dx%d" % (w, h),
+                                 "got": "%sx%s" % (live.get("width"), live.get("height"))})
+            got_hz = float(live.get("refreshRate") or 0)
+            if abs(got_hz - hz) > REFRESH_TOLERANCE_HZ:
+                problems.append({"monitor": name, "field": "refresh", "wanted": hz, "got": round(got_hz, 3)})
+        if (int(live.get("x") or 0), int(live.get("y") or 0)) != (
+            clean_int(mon.get("x"), -32768, 32767, 0), clean_int(mon.get("y"), -32768, 32767, 0)
+        ):
+            problems.append({"monitor": name, "field": "position",
+                             "wanted": [mon.get("x"), mon.get("y")],
+                             "got": [live.get("x"), live.get("y")]})
+        try:
+            if abs(float(live.get("scale") or 0) - float(mon.get("scale") or 1)) > SCALE_TOLERANCE:
+                problems.append({"monitor": name, "field": "scale",
+                                 "wanted": mon.get("scale"), "got": live.get("scale")})
+        except (TypeError, ValueError):
+            problems.append({"monitor": name, "field": "scale", "wanted": mon.get("scale"), "got": live.get("scale")})
+        if int(live.get("transform") or 0) != clean_int(mon.get("transform"), 0, 7, 0):
+            problems.append({"monitor": name, "field": "transform",
+                             "wanted": mon.get("transform"), "got": live.get("transform")})
+    return problems
+
+
+def advisory_checks(monitors, live_raw):
+    """HDR and VRR facts Hyprland reports, as warnings only.
+
+    Hyprland 0.56.2 reports "vrr" from the output's adaptiveSync state
+    (src/debug/HyprCtl.cpp), which modes 2 and 3 only turn on in fullscreen, and
+    the colour preset it falls back to when the panel lacks HDR
+    (Monitor.cpp applyMonitorRuleSoft). A mismatch here is reported, not reverted.
+    """
+    by_name = {m.get("name"): m for m in live_raw or []}
+    warnings = []
+    for mon in monitors:
+        live = by_name.get(mon.get("name") or "")
+        if not live or not mon.get("enabled", True) or live.get("disabled"):
+            continue
+        mode = hdr_mode(mon)
+        preset = str(live.get("colorManagementPreset") or "")
+        fmt = str(live.get("currentFormat") or "").upper()
+        if mode == 2 and preset not in ("hdr", "hdredid"):
+            warnings.append({"monitor": mon["name"], "field": "hdr", "wanted": "hdr", "got": preset or "unknown"})
+        if mode in (1, 2) and hypr_wire_bitdepth(mon.get("bitdepth")) == 10 and "2101010" not in fmt:
+            warnings.append({"monitor": mon["name"], "field": "bitdepth", "wanted": 10, "got": fmt or "unknown"})
+        if clean_int(mon.get("vrr"), 0, 3, 0) == 1 and live.get("vrr") is False:
+            warnings.append({"monitor": mon["name"], "field": "vrr", "wanted": "on", "got": "off"})
+    return warnings
+
+
+def verify_applied(monitors, attempts=None, delay=None):
+    attempts = VERIFY_ATTEMPTS if attempts is None else attempts
+    delay = VERIFY_DELAY if delay is None else delay
+    problems = [{"monitor": "", "field": "hyprctl", "wanted": "monitor list", "got": "no answer"}]
+    live = []
+    for i in range(max(1, attempts)):
+        live = hypr_json(["monitors", "all"])
+        if live is not None:
+            problems = compare_applied(monitors, live)
+            if not problems:
+                return [], advisory_checks(monitors, live)
+        if i + 1 < attempts:
+            time.sleep(delay)
+    return problems, []
+
+
 RULE_FIELD_RE = re.compile(r'(\w+)\s*=\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^,}\s]+)')
 KNOWN_MANAGERS = (
     ("oxrapzz.screenhub", "ScreenHub plugin", "writes its own block into monitors.lua"),
@@ -4574,7 +4686,16 @@ def config_errors():
     return (out.stdout or "").strip()
 
 
-def reload_hypr():
+def reload_guard_paused():
+    """Omarchy pauses reloads while a package update replaces config files."""
+    out = run(["omarchy-hyprland-reload-guard", "paused"], timeout=4)
+    return bool(out) and out.returncode == 0
+
+
+def reload_hypr(guard_wait=30.0):
+    deadline = time.time() + guard_wait
+    while reload_guard_paused() and time.time() < deadline:
+        time.sleep(1)
     run(["hyprctl", "reload"])
     time.sleep(0.15)
 
@@ -4628,21 +4749,11 @@ def clear_pending_revert():
     write_panel_state(st.get("wanted"), False, 0, st.get("screen") or "")
 
 
-def confirm_layout():
+def confirm_file_layout():
+    """Keep for a preview started by an older Screens, which already wrote the file."""
     with screens_lock():
         store = load_store()
         pending = store.get("pendingRevert") or {}
-        status = "kept"
-        if isinstance(pending, dict) and pending.get("afterBlockHash"):
-            try:
-                _, block, _ = split_managed(read_text(MONITORS_LUA))
-            except SafetyError:
-                block = None
-            if block is None or sha256_text(block) != pending.get("afterBlockHash"):
-                # Someone changed the block during the preview. Keep stops the
-                # countdown either way; there is nothing Screens can safely
-                # revert to any more.
-                status = "conflict"
         layout = pending.get("layout") if isinstance(pending, dict) else None
         if isinstance(layout, list) and layout:
             commit_layout_entries(store, layout)
@@ -4650,60 +4761,35 @@ def confirm_layout():
             text_px = pending.get("textPx") if isinstance(pending, dict) else None
             if isinstance(text_px, dict) and text_px:
                 commit_pending_text_px(store, text_px)
-        profile = pending.get("profile") if isinstance(pending, dict) else ""
-        if profile and status == "kept":
-            store = load_store()
-            store["active"] = profile
-            save_store(store)
         clear_pending_revert()
     data = snapshot()
-    data["transaction"] = status
+    data["transaction"] = "kept"
     return emit(data, 0)
 
 
-def revert_layout():
+def revert_file_layout():
+    """Revert for a preview started by an older Screens.
+
+    That version kept a whole-file copy and no record of what it wrote, so a
+    restore could overwrite someone else's edit. Leave the file, say so, and
+    point at the copy.
+    """
     with screens_lock():
         store = load_store()
-        pending = store.get("pendingRevert")
-        if not isinstance(pending, dict) or not pending:
-            data = snapshot()
-            data["transaction"] = "nothing"
-            return emit(data, 0)
-        if not pending.get("afterBlockHash"):
-            # A preview started by an older Screens: it kept a whole-file copy
-            # and no record of what it wrote, so it cannot prove a revert is
-            # safe. Leave the file alone and say so.
-            status = "conflict"
-        else:
-            try:
-                status = restore_block(pending)
-            except SafetyError as exc:
-                status = "conflict"
-                store = load_store()
-                store["lastConflict"] = {"at": time.time(), "code": exc.code, "message": exc.message}
-                save_store(store)
-        if status == "conflict":
-            store = load_store()
-            store["lastConflict"] = store.get("lastConflict") or {
-                "at": time.time(),
-                "code": "revert_conflict",
-                "message": "monitors.lua changed during the preview, so Screens did not revert it. "
-                           "Your backup is in ~/.local/state/im0001gt.screens/.",
-            }
-            save_store(store)
-        clear_pending_revert()
-        if status == "reverted":
-            reload_hypr()
-    data = snapshot()
-    data["transaction"] = status
-    if status == "conflict":
-        data["error"] = {
+        store["lastConflict"] = {
+            "at": time.time(),
             "code": "revert_conflict",
-            "message": "monitors.lua changed during the preview, so Screens did not revert it. "
-                       "Check the layout, or restore a backup from ~/.local/state/im0001gt.screens/.",
-            "details": {},
+            "message": "An older Screens started this preview and cannot prove a revert is safe. "
+                       "monitors.lua was left as it is; the earlier copy is %s." % REVERT_LUA,
         }
-    return emit(data, 0 if status != "conflict" else 5)
+        store["pendingRevert"] = None
+        save_store(store)
+        st = read_panel_state()
+        write_panel_state(st.get("wanted"), False, 0, st.get("screen") or "")
+    data = snapshot()
+    data["transaction"] = "conflict"
+    data["error"] = {"code": "revert_conflict", "message": store["lastConflict"]["message"], "details": {}}
+    return emit(data, 5)
 
 
 def pending_revert_due():
@@ -4777,65 +4863,67 @@ def rollback(tx):
     return status
 
 
-def apply(payload, gdk=None, preview=False, profile=""):
+class Refusal(Exception):
+    """A request display-ctl turns down before changing anything."""
+
+    def __init__(self, error, code):
+        super().__init__(error.message)
+        self.error = error
+        self.code = code
+
+
+def validated_monitors(payload):
+    """Sanitize an apply payload and check it against the live displays."""
     monitors = payload.get("monitors") if isinstance(payload, dict) else None
     if not isinstance(monitors, list) or not monitors:
-        print("apply: expected {\"monitors\": [...]}", file=sys.stderr)
-        return 2
+        raise Refusal(SafetyError("bad_request", 'apply: expected {"monitors": [...]}'), 2)
     conflicts = detect_conflicts()
     if conflicts.get("blocking"):
-        return emit_error(SafetyError(
+        raise Refusal(SafetyError(
             "other_manager",
             conflicts.get("message") or "another display tool is managing the screens",
         ), 2)
-    expect_hash = payload.get("configHash") if isinstance(payload.get("configHash"), str) else None
     known = {clean_connector(m.get("name")) for m in monitors if clean_connector(m.get("name"))}
     monitors = [sanitize_monitor(m, known) for m in monitors]
-    enabled = [m for m in monitors if m.get("enabled", True)]
-    if not enabled:
-        return emit_error(SafetyError("no_display", "Screens will not turn every display off."), 2)
+    if not [m for m in monitors if m.get("enabled", True)]:
+        raise Refusal(SafetyError("no_display", "Screens will not turn every display off."), 2)
     live_raw = hypr_json(["monitors", "all"])
     if live_raw is None:
-        return emit_error(SafetyError("no_hyprland", "Hyprland did not answer. Nothing was written."), 2)
+        raise Refusal(SafetyError("no_hyprland", "Hyprland did not answer. Nothing was changed."), 2)
     bad = validate_modes(monitors, live_raw)
     if bad:
-        return emit_error(SafetyError(
+        raise Refusal(SafetyError(
             "mode_not_advertised",
-            "A display does not advertise the mode you picked. Nothing was written.",
+            "A display does not advertise the mode you picked. Nothing was changed.",
             {"monitors": bad},
         ), 2)
-    clean_scales_for(monitors)
+    return clean_scales_for(monitors)
+
+
+def apply(payload, gdk=None, preview=False, profile=""):
+    if preview:
+        return apply_preview(payload, profile=profile)
+    return apply_to_file(payload, gdk=gdk, profile=profile)
+
+
+def apply_to_file(payload, gdk=None, profile=""):
+    """Write monitors.lua at once (keys, enable, unmirror, recovery), verify, roll back on failure."""
+    try:
+        monitors = validated_monitors(payload)
+    except Refusal as r:
+        return emit_error(r.error, r.code)
+    expect_hash = payload.get("configHash") if isinstance(payload.get("configHash"), str) else None
     try:
         with screens_lock():
-            store = load_store()
-            earlier = store.get("pendingRevert") if isinstance(store.get("pendingRevert"), dict) else None
-            if earlier and not earlier.get("afterBlockHash"):
-                earlier = None
-            if earlier and preview:
-                # A second Apply during a preview keeps the first undo point,
-                # so Revert still goes back to the layout before either.
-                _, block, _ = split_managed(read_text(MONITORS_LUA))
-                if block is None or sha256_text(block) != earlier.get("afterBlockHash"):
-                    raise SafetyError(
-                        "changed_externally",
-                        "monitors.lua changed during the preview. Revert or Keep first.",
-                    )
+            if load_store().get("pendingRevert"):
+                raise SafetyError("preview_pending", "Keep or Revert the layout you are trying first.")
             tx = write_monitors_tx(monitors, gdk=gdk, expect_hash=expect_hash)
             if tx is None:
                 return emit_error(SafetyError("nothing_to_write", "No display to write."), 2)
             sync_internal_overlay(monitors)
             if tx["changed"]:
                 reload_hypr()
-            max_vrr = 0
-            for mon in monitors:
-                if mon.get("enabled", True):
-                    max_vrr = max(max_vrr, clean_int(mon.get("vrr"), 0, 3, 0))
-            run([
-                "hyprctl",
-                "eval",
-                "hl.config({ misc = { vrr = %d }, render = { cm_auto_hdr = %d } })"
-                % (max_vrr, auto_hdr_render(monitors)),
-            ])
+            run(["hyprctl", "eval", vrr_hdr_config_lua(monitors)])
             errors = config_errors()
             if errors:
                 status = rollback(tx) if tx["changed"] else "nothing"
@@ -4843,38 +4931,391 @@ def apply(payload, gdk=None, preview=False, profile=""):
                     "config_errors", "Hyprland reported config errors, so Screens undid the change.",
                     {"errors": errors, "rollback": status},
                 ), 1)
-            prev_store = load_store()
-            staged_layout = remember_layout(monitors, commit=not preview)
-            if not preview:
-                refresh_active_profile(monitors)
-            wake_new_outputs(monitors, prev_store)
-            if load_store().get("manageWorkspaces"):
-                pin_and_save_plan(monitors)
-            else:
-                write_workspaces_json(False, [], load_store().get("workspaceLayouts") or {})
-            if preview:
-                deadline = time.time() + 20
-                record = transaction_record(tx)
-                if earlier:
-                    record["beforeText"] = earlier.get("beforeText")
-                    record["beforeBlock"] = earlier.get("beforeBlock")
-                pending = dict(record)
-                pending["deadline"] = deadline
-                if profile:
-                    pending["profile"] = profile
-                if isinstance(staged_layout, list) and staged_layout:
-                    pending["layout"] = staged_layout
-                store = load_store()
-                store["pendingRevert"] = pending
-                save_store(store)
-                write_panel_state(True, True, deadline)
+            problems, warnings = verify_applied(monitors)
+            if problems:
+                status = rollback(tx) if tx["changed"] else "nothing"
+                return emit_error(SafetyError(
+                    "not_adopted",
+                    "Hyprland did not adopt the layout you asked for, so Screens undid it.",
+                    {"mismatches": problems, "rollback": status},
+                ), 4)
+            after_layout_change(monitors, commit=True)
     except SafetyError as exc:
         extra = {}
         if exc.code == "consent_required":
             extra["plan"] = build_plan(monitors)
         return emit_error(exc, 3, extra)
     data = snapshot()
-    data["transaction"] = "pending" if preview else "applied"
+    data["transaction"] = "applied"
+    if warnings:
+        data["warnings"] = warnings
+    return emit(data, 0)
+
+
+def vrr_hdr_config_lua(monitors):
+    max_vrr = 0
+    for mon in monitors:
+        if mon.get("enabled", True):
+            max_vrr = max(max_vrr, clean_int(mon.get("vrr"), 0, 3, 0))
+    return "hl.config({ misc = { vrr = %d }, render = { cm_auto_hdr = %d } })" % (
+        max_vrr, auto_hdr_render(monitors))
+
+
+def after_layout_change(monitors, commit):
+    """Bookkeeping once Hyprland shows the layout: remembered desk, wake, workspaces."""
+    prev_store = load_store()
+    staged = remember_layout(monitors, commit=commit)
+    if commit:
+        refresh_active_profile(monitors)
+    wake_new_outputs(monitors, prev_store)
+    if load_store().get("manageWorkspaces"):
+        pin_and_save_plan(monitors)
+    else:
+        write_workspaces_json(False, [], load_store().get("workspaceLayouts") or {})
+    return staged
+
+
+# ---------------------------------------------------------------------------
+# Runtime preview and watchdog
+#
+# A preview never touches monitors.lua. Its rules go to the running compositor
+# with `hyprctl eval`; a reload clears every rule and runs the config again
+# (Hyprland 0.56.2, src/config/lua/ConfigManager.cpp), so `hyprctl reload`
+# puts back exactly what the file says. Only Keep writes the file.
+#
+# A crash, a hung shell, a logout or a reboot during the preview therefore
+# leaves the file as it was. A detached watchdog process (its own session, so
+# killing or restarting omarchy-shell does not take it down) reloads at the
+# deadline. The shell's revert-if-due timer and every `state` call are second
+# and third lines of defence. Each transaction has an id; a watchdog only acts
+# on its own, and reverting twice is a no-op.
+# ---------------------------------------------------------------------------
+
+PREVIEW_SECONDS_DEFAULT = 20
+
+
+def preview_seconds():
+    try:
+        value = float(os.environ.get("SCREENS_PREVIEW_SECONDS") or PREVIEW_SECONDS_DEFAULT)
+    except ValueError:
+        value = PREVIEW_SECONDS_DEFAULT
+    return max(1.0, min(60.0, value))
+
+
+def current_instance():
+    return os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+
+
+def runtime_pending(store=None):
+    store = store if store is not None else load_store()
+    pending = store.get("pendingRevert")
+    if isinstance(pending, dict) and pending.get("mode") == "runtime" and pending.get("txid"):
+        return pending
+    return None
+
+
+def runtime_lua(new_block, monitors):
+    """The block's rules as a chunk for `hyprctl eval` (no markers, no env)."""
+    lines = []
+    for line in new_block.splitlines():
+        if line.startswith(MANAGED_BEGIN) or line.startswith(MANAGED_END) or line.startswith("hl.env("):
+            continue
+        lines.append(line)
+    # The file leaves a laptop panel's off switch to Omarchy's overlay, which a
+    # preview must not touch; switch it off for the preview only.
+    for mon in monitors:
+        if is_internal_panel(mon) and not mon.get("enabled", True):
+            name = clean_connector(mon.get("name"))
+            if name:
+                lines.append("hl.monitor({ output = %s, disabled = true })" % lua_str(name))
+    return "\n".join(lines) + "\n"
+
+
+def hypr_eval(lua):
+    out = run(["hyprctl", "eval", lua], timeout=8)
+    if not out or out.returncode != 0:
+        return False
+    answer = (out.stdout or "").strip().lower()
+    return answer in ("", "ok")
+
+
+def record_transaction(txid, status, reason=""):
+    store = load_store()
+    store["lastTransaction"] = {"txid": txid, "status": status, "reason": reason, "at": time.time()}
+    save_store(store)
+
+
+def finish_preview(pending, status, reason):
+    """Reload first, then clear: an interruption in between only repeats the reload."""
+    reload_hypr()
+    store = load_store()
+    current = runtime_pending(store)
+    if current and current.get("txid") == pending.get("txid"):
+        store["pendingRevert"] = None
+        save_store(store)
+    st = read_panel_state()
+    write_panel_state(st.get("wanted"), False, 0, st.get("screen") or "")
+    record_transaction(pending.get("txid"), status, reason)
+
+
+def revert_runtime(txid=None, reason="revert"):
+    """Drop the preview's runtime rules. Returns reverted, nothing, or discarded."""
+    with screens_lock():
+        pending = runtime_pending()
+        if not pending or (txid and pending.get("txid") != txid):
+            return "nothing"
+        if pending.get("instance") and current_instance() and pending["instance"] != current_instance():
+            # Another Hyprland session: its rules died with the old one, and
+            # the file never changed. Nothing to undo; just forget it.
+            store = load_store()
+            store["pendingRevert"] = None
+            save_store(store)
+            record_transaction(pending.get("txid"), "discarded", "new session")
+            return "discarded"
+        finish_preview(pending, "reverted", reason)
+        return "reverted"
+
+
+def watchdog_alive(pending):
+    pid = pending.get("watchdogPid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            cmd = fh.read().split(b"\0")
+    except OSError:
+        return False
+    return b"watch" in cmd and pending.get("txid", "").encode() in cmd
+
+
+def spawn_watchdog(txid):
+    """Start a watchdog in its own session, detached from the shell."""
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", CTL_PATH, "watch", txid],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+    except OSError:
+        return 0
+    return proc.pid
+
+
+def ensure_watchdog():
+    """Make sure a pending preview is supervised, reverted, or forgotten."""
+    pending = runtime_pending()
+    if not pending:
+        return "none"
+    if pending.get("instance") and current_instance() and pending["instance"] != current_instance():
+        return revert_runtime(pending["txid"], "new session")
+    if time.time() >= float(pending.get("deadline") or 0):
+        return revert_runtime(pending["txid"], "deadline")
+    if watchdog_alive(pending):
+        return "watched"
+    pid = spawn_watchdog(pending["txid"])
+    with screens_lock():
+        store = load_store()
+        current = runtime_pending(store)
+        if current and current.get("txid") == pending["txid"]:
+            current["watchdogPid"] = pid
+            save_store(store)
+    return "respawned"
+
+
+def watch(txid):
+    """Watchdog main loop: revert this transaction at its deadline, then exit."""
+    while True:
+        pending = runtime_pending()
+        if not pending or pending.get("txid") != txid:
+            return 0
+        if pending.get("instance") and current_instance() and pending["instance"] != current_instance():
+            return 0
+        remaining = float(pending.get("deadline") or 0) - time.time()
+        if remaining <= 0:
+            # Never reload into a half-updated config; a package update
+            # finishes in minutes, and the preview is harmless meanwhile.
+            if reload_guard_paused() and remaining > -600:
+                time.sleep(1)
+                continue
+            try:
+                revert_runtime(txid, "deadline")
+            except SafetyError:
+                time.sleep(0.5)
+                continue
+            return 0
+        time.sleep(max(0.05, min(0.5, remaining)))
+
+
+def apply_preview(payload, profile=""):
+    try:
+        monitors = validated_monitors(payload)
+    except Refusal as r:
+        return emit_error(r.error, r.code)
+    expect_hash = payload.get("configHash") if isinstance(payload.get("configHash"), str) else None
+    warnings = []
+    try:
+        with screens_lock():
+            store = load_store()
+            if consent_state(store) == "none":
+                raise SafetyError("consent_required", "Screens has not been allowed to edit monitors.lua yet.")
+            if store.get("pendingRevert") and not runtime_pending(store):
+                raise SafetyError("preview_pending", "Keep or Revert the layout you are trying first.")
+            earlier = runtime_pending(store)
+            existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+            current_hash = sha256_text(existing)
+            if expect_hash and current_hash != expect_hash:
+                raise SafetyError("changed_externally",
+                                  "monitors.lua changed since Screens last read it. Refresh, then apply again.")
+            if earlier and earlier.get("configHash") != current_hash:
+                raise SafetyError("changed_externally",
+                                  "monitors.lua changed during the preview. Revert, then try again.")
+            prepared = prepare_monitors_for_write(monitors)
+            text, new_block, old_block = compose_monitors_text(existing, prepared)
+            check_block_owned(old_block, store)
+            error = lua_syntax_error(text)
+            if error:
+                raise SafetyError("lua_syntax", "The generated rules do not parse: %s" % error)
+            ensure_original_backup(existing)
+
+            def give_up(err, code):
+                if earlier:
+                    finish_preview(earlier, "reverted", err.code)
+                else:
+                    reload_hypr()
+                return emit_error(err, code)
+
+            if not hypr_eval(runtime_lua(new_block, monitors)):
+                return give_up(SafetyError("eval_failed", "Hyprland refused the layout. Nothing was saved."), 1)
+            run(["hyprctl", "eval", vrr_hdr_config_lua(monitors)])
+            errors = config_errors()
+            if errors:
+                return give_up(SafetyError("config_errors", "Hyprland reported errors, so Screens undid the preview.",
+                                           {"errors": errors, "rollback": "reverted"}), 1)
+            problems, warnings = verify_applied(monitors)
+            if problems:
+                return give_up(SafetyError(
+                    "not_adopted",
+                    "Hyprland did not adopt the layout you asked for, so Screens undid it.",
+                    {"mismatches": problems, "rollback": "reverted"},
+                ), 4)
+            staged = after_layout_change(monitors, commit=False)
+            txid = os.urandom(12).hex()
+            deadline = time.time() + preview_seconds()
+            pending = {
+                "mode": "runtime",
+                "txid": txid,
+                "deadline": deadline,
+                "instance": current_instance(),
+                "configHash": current_hash,
+                "monitors": monitors,
+                "createdAt": time.time(),
+            }
+            if profile:
+                pending["profile"] = profile
+            if isinstance(staged, list) and staged:
+                pending["layout"] = staged
+            store = load_store()
+            store["pendingRevert"] = pending
+            save_store(store)
+            write_panel_state(True, True, deadline)
+            # Fault injection for tests: die between recording the preview and
+            # starting its watchdog, the window the other defences must cover.
+            if os.environ.get("SCREENS_FAULT") == "before-watchdog":
+                os._exit(70)
+            pid = spawn_watchdog(txid)
+            store = load_store()
+            if runtime_pending(store):
+                store["pendingRevert"]["watchdogPid"] = pid
+                save_store(store)
+    except SafetyError as exc:
+        extra = {}
+        if exc.code == "consent_required":
+            extra["plan"] = build_plan(monitors)
+        return emit_error(exc, 3, extra)
+    data = snapshot()
+    data["transaction"] = "pending"
+    if warnings:
+        data["warnings"] = warnings
+    return emit(data, 0)
+
+
+def keep_runtime(pending):
+    """Write the previewed layout to monitors.lua. Returns (status, error or None)."""
+    with screens_lock():
+        current = runtime_pending()
+        if not current or current.get("txid") != pending.get("txid"):
+            return "nothing", None
+        pending = current
+        if time.time() >= float(pending.get("deadline") or 0):
+            finish_preview(pending, "reverted", "expired before Keep")
+            return "expired", SafetyError("expired", "The preview had already expired, so it was undone.")
+        try:
+            tx = write_monitors_tx(pending.get("monitors") or [], expect_hash=pending.get("configHash"),
+                                   reason="keep")
+        except SafetyError as exc:
+            finish_preview(pending, "conflict", exc.code)
+            return "conflict", SafetyError(
+                exc.code,
+                exc.message + " The layout was not saved; your displays are back on the saved config.",
+            )
+        monitors = pending.get("monitors") or []
+        sync_internal_overlay(monitors)
+        if tx and tx["changed"]:
+            reload_hypr()
+        run(["hyprctl", "eval", vrr_hdr_config_lua(monitors)])
+        problems, _ = verify_applied(monitors)
+        if problems and tx and tx["changed"]:
+            rollback(tx)
+            finish_preview(pending, "not_adopted", "after save")
+            return "not_adopted", SafetyError(
+                "not_adopted",
+                "After saving, Hyprland did not show the same layout, so Screens put the file back.",
+                {"mismatches": problems, "rollback": "reverted"},
+            )
+        store = load_store()
+        layout = pending.get("layout")
+        if isinstance(layout, list) and layout:
+            commit_layout_entries(store, layout)
+            store = load_store()
+        if pending.get("profile"):
+            store["active"] = pending["profile"]
+        store["pendingRevert"] = None
+        save_store(store)
+        st = read_panel_state()
+        write_panel_state(st.get("wanted"), False, 0, st.get("screen") or "")
+        record_transaction(pending.get("txid"), "kept")
+        return "kept", None
+
+
+def confirm_layout():
+    pending = runtime_pending()
+    if not pending:
+        if load_store().get("pendingRevert"):
+            return confirm_file_layout()
+        data = snapshot()
+        data["transaction"] = "nothing"
+        return emit(data, 0)
+    try:
+        status, error = keep_runtime(pending)
+    except SafetyError as exc:
+        return emit_error(exc, 3)
+    data = snapshot()
+    data["transaction"] = status
+    if error:
+        data["error"] = error.public()
+        return emit(data, 5 if status == "conflict" else 4)
+    return emit(data, 0)
+
+
+def revert_layout():
+    if not runtime_pending() and load_store().get("pendingRevert"):
+        return revert_file_layout()
+    try:
+        status = revert_runtime(reason="user")
+    except SafetyError as exc:
+        return emit_error(exc, 3)
+    data = snapshot()
+    data["transaction"] = status
     return emit(data, 0)
 
 
@@ -5016,10 +5457,12 @@ def apply_profile(name):
         return 2
     live = snapshot()["monitors"]
     merged = merge_profile(profile, live)
-    store["active"] = name
+    store = load_store()
     store["lastKey"] = connected_key(live)
     save_store(store)
-    return apply({"monitors": merged})
+    # A profile changes real displays, so it goes through the same preview,
+    # verification and Keep / Revert as a drag. Keep makes it the active one.
+    return apply({"monitors": merged}, preview=True, profile=name)
 
 
 def set_auto(value):
@@ -5766,6 +6209,10 @@ def main(argv):
         return 0
     cmd = argv[0]
     if cmd == "state":
+        try:
+            ensure_watchdog()
+        except SafetyError:
+            pass
         print(json.dumps(snapshot(), separators=(",", ":")))
         return 0
     if cmd == "backup-original":
@@ -5827,9 +6274,17 @@ def main(argv):
     if cmd == "revert":
         return revert_layout()
     if cmd == "revert-if-due":
+        if runtime_pending():
+            try:
+                ensure_watchdog()
+            except SafetyError:
+                return 3
+            return 0
         if pending_revert_due():
             return revert_layout()
         return 0
+    if cmd == "watch":
+        return watch(argv[1] if len(argv) > 1 else "")
     if cmd == "apply":
         args = argv[1:]
         preview = False
