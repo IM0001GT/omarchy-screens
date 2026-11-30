@@ -55,6 +55,14 @@ Panel {
   property bool showHybridNotice: false
   property var conflict: null
   property bool conflictDismissed: false
+  // Config safety (display-ctl inspect / plan / consent). Nothing is written
+  // until the user allows it; errors and plans arrive with each snapshot.
+  property var safety: ({ consent: "none", configHash: "" })
+  property var safetyError: null
+  property var safetyPlan: null
+  property var safetyWarnings: []
+  property bool consentPending: false
+  property bool applyGotJson: false
   property var scaleKeys: ({ status: "" })
   property bool hdrTuning: false
   property bool barCareOpen: false
@@ -303,6 +311,9 @@ Panel {
     setNightlightProc.command = ["bash", "-lc",
       "pgrep -x hyprsunset >/dev/null || { setsid uwsm-app -- hyprsunset >/dev/null 2>&1 & sleep 1; }; " +
       "hyprctl hyprsunset temperature " + temp + " >/dev/null 2>&1; " +
+      // Even 6500K tints the screen. Off also restores the identity matrix,
+      // as Omarchy's own nightlight service does.
+      (temp >= 6500 ? "hyprctl hyprsunset identity >/dev/null 2>&1; " : "") +
       "omarchy-shell -q nightlight refresh >/dev/null 2>&1 || true"
     ]
     setNightlightProc.running = true
@@ -422,6 +433,7 @@ Panel {
     else
       root.conflict = null
     root.scaleKeys = (data && data.scaleKeys) ? data.scaleKeys : ({ status: "" })
+    root.adoptSafety(data)
     if (root.activeProfile && !root.namingProfile) root.profileName = root.activeProfile
     if (root.detectPending) {
       root.detectPending = false
@@ -473,7 +485,11 @@ Panel {
       root.applying = true
       return
     }
-    var payload = JSON.stringify(Model.applyPayload(Model.normalizeOrigin(Model.clone(root.monitors))))
+    var body = Model.applyPayload(Model.normalizeOrigin(Model.clone(root.monitors)))
+    // display-ctl refuses the write if monitors.lua changed since this hash.
+    if (root.safety && root.safety.configHash) body.configHash = String(root.safety.configHash)
+    var payload = JSON.stringify(body)
+    root.applyGotJson = false
     applyProc.command = preview
       ? [root.ctl, "apply", "--preview", payload]
       : [root.ctl, "apply", payload]
@@ -634,6 +650,80 @@ Panel {
     if (!root.isPanelOwner()) return
     if (root.opened) root.controller.hide()
     Qt.callLater(root.forceShowPanel)
+  }
+
+  function adoptSafety(data) {
+    if (data && data.safety) root.safety = data.safety
+    root.safetyWarnings = (data && data.warnings) ? data.warnings : []
+    if (data && data.error) {
+      root.safetyError = data.error
+      root.safetyPlan = data.plan || null
+      // An optimistic countdown started in applyNow has nothing to count
+      // down to when display-ctl refused or rolled back.
+      if (root.pendingConfirm && !data.pendingRevert) {
+        revertTick.stop()
+        root.pendingConfirm = false
+        root.writePanelState(true, false, 0)
+        // applyDraft sets the text size before display-ctl answers; a
+        // refused or undone Apply puts the previous size back too.
+        root.restoreLiveTextSize()
+      }
+    } else if (data && data.transaction) {
+      root.safetyError = null
+      root.safetyPlan = null
+    }
+    // A profile applied by display-ctl starts its own preview: show Keep.
+    if (data && data.pendingRevert && data.transaction === "pending" && !root.pendingConfirm) {
+      var left = Math.ceil(Number(data.pendingRevert.deadline || 0) - Date.now() / 1000)
+      root.pendingConfirm = true
+      root.revertLeft = Math.max(1, Math.min(30, left))
+      revertTick.restart()
+      root.claimPanelOwner()
+      root.writePanelState(true, true, Number(data.pendingRevert.deadline || 0))
+      if (!root.opened) root.open()
+    }
+  }
+
+  function safetyText() {
+    var e = root.safetyError
+    if (!e) return ""
+    var lines = [String(e.message || "")]
+    var d = e.details || {}
+    var rows = d.mismatches || d.monitors || []
+    for (var i = 0; i < rows.length && i < 6; i++) {
+      var r = rows[i]
+      if (r.field) lines.push(r.monitor + ": " + r.field + " wanted " + JSON.stringify(r.wanted) + ", got " + JSON.stringify(r.got))
+      else lines.push(r.monitor + ": " + r.problem + (r.requested ? " (" + r.requested + ")" : ""))
+    }
+    return lines.join("\n")
+  }
+
+  function planText() {
+    var p = root.safetyPlan
+    if (!p) return ""
+    var lines = []
+    for (var i = 0; i < (p.files || []).length; i++)
+      lines.push("Will " + p.files[i].action + " in " + p.files[i].path + ". Lines outside it stay as they are.")
+    for (var j = 0; j < (p.overridden || []).length; j++)
+      lines.push("Line " + p.overridden[j].line + " (" + (p.overridden[j].output || "fallback") + ") is outranked by Screens and stays in the file.")
+    for (var k = 0; k < (p.inherited || []).length; k++)
+      lines.push("Line " + p.inherited[k].line + " shares its output name with Screens, so " + p.inherited[k].fields.join(", ") + " still apply.")
+    for (var m = 0; m < (p.managers || []).length; m++)
+      lines.push(p.managers[m].name + ": " + p.managers[m].why)
+    if (p.blocked) lines.push(String(p.blocked.message || ""))
+    return lines.join("\n")
+  }
+
+  function allowAndApply() {
+    var hash = root.safetyPlan && root.safetyPlan.configHash ? String(root.safetyPlan.configHash) : ""
+    root.consentPending = true
+    consentProc.command = [root.ctl, "consent", "grant", hash]
+    consentProc.running = true
+  }
+
+  function dismissSafety() {
+    root.safetyError = null
+    root.safetyPlan = null
   }
 
   function applyDraft() {
@@ -915,6 +1005,7 @@ Panel {
       root.pendingProfile = name
       return
     }
+    root.applyGotJson = false
     applyProc.command = [root.ctl, "profile", "apply", name]
     root.applying = true
     applyProc.running = true
@@ -1256,7 +1347,10 @@ Panel {
         if (root.stickyPanel || root.pendingConfirm)
           root.armDismissGuard()
         root.applying = false
-        try { root.adopt(JSON.parse(text)) }
+        try {
+          root.adopt(JSON.parse(text))
+          root.applyGotJson = true
+        }
         catch (e) { root.refresh() }
         if (root.pendingProfile) {
           var nextProfile = root.pendingProfile
@@ -1275,7 +1369,31 @@ Panel {
     onExited: function(code) {
       if (code !== 0) {
         root.applying = false
-        root.refresh()
+        // display-ctl prints a snapshot with the reason when it refuses or
+        // rolls back; refreshing over it would also drop the user's draft.
+        Qt.callLater(function() { if (!root.applyGotJson) root.refresh() })
+      }
+    }
+  }
+
+  Process {
+    id: consentProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var ok = false
+        try {
+          var data = JSON.parse(text)
+          ok = !data.error
+          root.adopt(data)
+        } catch (e) { root.refresh() }
+        var go = root.consentPending && ok
+        root.consentPending = false
+        if (go) {
+          root.safetyError = null
+          root.safetyPlan = null
+          root.applyDraft()
+        }
       }
     }
   }
@@ -1503,6 +1621,91 @@ Panel {
           id: panelColumn
           width: panelFlick.width
           spacing: Style.space(10)
+
+          Column {
+            id: safetyBanner
+            readonly property string blockStatus: (root.safety && root.safety.block) ? String(root.safety.block.status || "") : ""
+            visible: !!root.safetyError || root.safetyWarnings.length > 0
+              || blockStatus === "edited" || blockStatus === "damaged"
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              visible: text !== ""
+              text: root.safetyError ? root.safetyText()
+                : ((safetyBanner.blockStatus === "edited" || safetyBanner.blockStatus === "damaged")
+                  ? String(root.safety.block.message || "") : "")
+              color: root.screenFg
+              font.family: root.screenFont
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              visible: !!root.safetyPlan
+              text: root.planText()
+              color: root.screenFg
+              opacity: 0.8
+              font.family: root.screenFont
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              visible: root.safetyWarnings.length > 0
+              text: {
+                var out = []
+                for (var i = 0; i < root.safetyWarnings.length; i++) {
+                  var w = root.safetyWarnings[i]
+                  out.push(w.monitor + ": " + w.field + " is " + w.got + " (asked for " + w.wanted + ")")
+                }
+                return out.join("\n")
+              }
+              color: root.screenFg
+              opacity: 0.8
+              font.family: root.screenFont
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              spacing: Style.space(8)
+
+              Button {
+                visible: !!(root.safetyError && root.safetyError.code === "consent_required"
+                  && root.safetyPlan && !root.safetyPlan.blocked)
+                text: "Allow and apply"
+                fontSize: Style.font.caption
+                fontFamily: root.screenFont
+                foreground: root.screenFg
+                bordered: true
+                horizontalPadding: Style.space(10)
+                verticalPadding: Style.space(4)
+                tooltipText: "Let Screens keep its own block at the end of monitors.lua. Your lines stay where they are, and Apply still waits for Keep."
+                onClicked: root.allowAndApply()
+              }
+
+              Button {
+                text: (root.safetyError && root.safetyError.code === "consent_required") ? "Not now" : "Got it"
+                fontSize: Style.font.caption
+                fontFamily: root.screenFont
+                foreground: root.screenFg
+                bordered: true
+                horizontalPadding: Style.space(10)
+                verticalPadding: Style.space(4)
+                onClicked: {
+                  root.dismissSafety()
+                  root.safetyWarnings = []
+                }
+              }
+            }
+          }
 
           Column {
             visible: !!(root.conflict && !root.conflictDismissed)

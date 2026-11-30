@@ -56,8 +56,10 @@ Item {
     if (!recoverProc.running) recoverProc.running = true
   }
 
+  // Loading the plugin must not change the user's config. Screens used to run
+  // `display-ctl claim` here, which rewrote monitors.lua, bindings.lua and
+  // shell.json. The panel now inspects read-only and asks before the first write.
   Component.onCompleted: {
-    if (!claimProc.running) claimProc.running = true
     Qt.callLater(root.applyCareVisuals)
     Qt.callLater(root.requestRecover)
   }
@@ -66,12 +68,6 @@ Item {
   onBarHoveredChanged: if (root.careEnabled) root.applyCareVisuals()
   onBarHiddenChanged: if (root.careEnabled) root.applyCareVisuals()
   onBarChanged: root.applyCareVisuals()
-
-  Process {
-    id: claimProc
-    command: [root.ctl, "claim"]
-    stdout: StdioCollector { waitForEnd: true }
-  }
 
   Process {
     id: recoverProc

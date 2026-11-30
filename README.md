@@ -39,7 +39,7 @@ omarchy plugin add https://github.com/IM0001GT/omarchy-screens --enable
 
 That places the plugin in `~/.config/omarchy/plugins/im0001gt.screens/` and can drop the widget on the right side of the bar, next to Display.
 
-The first time Screens runs, it copies every stock file it may change into `~/.local/state/im0001gt.screens/originals/` (and a copy of `monitors.lua` at `original-monitors.lua`). Those copies are never overwritten, live outside the plugin directory, and do not depend on a system snapshot. It then starts from a **fresh** Screens-owned `monitors.lua` taken from the live Hyprland layout, so leftover edits from hyprmoncfg or another layout tool cannot keep controlling the desk.
+Enabling or opening Screens changes none of your config. It reads `monitors.lua`, lists the monitor rules already there and any other tool that manages displays, and copies the stock files it may later change into `~/.local/state/im0001gt.screens/originals/`. The first **Apply** shows what it would write (one Screens block at the end of `monitors.lua`) and which of your rules that block outranks, and writes only after you click **Allow and apply**. See [Config safety](docs/CONFIG-SAFETY.md).
 
 If [hyprmoncfg](https://github.com/crmne/omarchy-hyprmoncfg) is still managing displays, the Screens panel offers **Keep unmanaged** (`hyprmoncfg unmanage`, plugin can stay) or **Remove hyprmoncfg** (unmanage, then `omarchy plugin remove crmne.hyprmoncfg`). Screens does not do either until you click. If hyprmoncfg is already unmanaged, Screens takes over and only reminds you the plugin is still on the bar until you keep or remove it. The AUR package is left unless you drop it yourself.
 
@@ -98,7 +98,7 @@ The bar still uses the Screens workspace widget (`im0001gt.screens.workspaces`),
 - **On connect** reapplies a matching profile when a display is plugged in
 - Turning a display on, or turning **Mirror** off, restores the matching saved layout instead of leaving tiles stacked
 
-Changes write `~/.config/hypr/monitors.lua` after you drag, turn a display on, or save. Later applies keep a short rolling set of timestamped copies in `~/.local/state/im0001gt.screens/`. Leftover rules from stock Omarchy, hyprmoncfg, or another editor are replaced after the original file is copied aside.
+Apply tries the layout live without touching any file. If you do not press **Keep** within 20 seconds, a watchdog that outlives the shell reloads Hyprland from your unchanged config. **Keep** writes only the Screens block in `~/.config/hypr/monitors.lua`, between `-- BEGIN im0001gt.screens` and `-- END im0001gt.screens`. Lines outside it are yours and are never rewritten. Before each write Screens checks the file is still what it last read, makes a backup it reads back and hashes, and refuses if the block was edited elsewhere. Apply and Keep both read every display back from Hyprland (mode, refresh within 0.1 Hz, position, scale, rotation) and undo the change if any display did not take it. Profiles go through the same 20 second Keep / Revert.
 
 Move it with `omarchy bar move im0001gt.screens`.
 
@@ -135,16 +135,22 @@ omarchy restart shell
 
 ## Uninstall
 
-Restore the pre-Screens files first, then remove the plugin:
+Remove the Screens block first, then the plugin:
 
 ```bash
-~/.config/omarchy/plugins/im0001gt.screens/scripts/display-ctl restore-original
+~/.config/omarchy/plugins/im0001gt.screens/scripts/display-ctl release
 omarchy plugin remove im0001gt.screens
 ```
 
-That puts back `monitors.lua`, `bindings.lua`, `shell.json`, and any workspace-layout files Screens captured (including IDs above 10), then removes the scale-key block, the brightness wrapper Screens added, and the generated `im0001gt.screens.workspaces` companion plugin.
+`release` removes only what Screens added: its block in `monitors.lua`, its scale-key block in `bindings.lua`, and the brightness link if it points at Screens. Every edit you made since stays. It refuses if the Screens block was edited by hand. If `shell.json` still lists the Screens workspace widget it prints the command to switch back rather than editing the file.
 
-Omarchy does not run an uninstall hook. If the plugin is already gone, the same restore still works from the first-install copy (it survives `plugin remove` and is independent of Timeshift or other system snapshots):
+To go back to the files exactly as they were before Screens, discarding later edits:
+
+```bash
+~/.config/omarchy/plugins/im0001gt.screens/scripts/display-ctl restore-original --discard-later-edits
+```
+
+Omarchy does not run an uninstall hook. A Screens block left behind keeps working without the plugin, since it is plain Hyprland Lua. If the plugin is already gone, the first-install copy can still be put back. This overwrites the files with that copy:
 
 ```bash
 ~/.local/state/im0001gt.screens/restore.sh
@@ -156,9 +162,9 @@ Profiles stay in `~/.local/state/im0001gt.screens/` until you delete that direct
 
 Plugins run as unsandboxed code inside `omarchy-shell`. Screens does not use the network at runtime, does not ship binaries, and does not request extra privileges. It writes only files under your home directory:
 
-- `~/.config/hypr/monitors.lua` — layout, scale, HDR, VRR
-- `~/.config/hypr/bindings.lua` — Super+/ and Super+Alt+/ scale keys
-- `~/.config/omarchy/shell.json` — swaps in the Screens workspace widget so names and icons can show
+- `~/.config/hypr/monitors.lua` — only the Screens block, only after you allow it and press Apply
+- `~/.config/hypr/bindings.lua` — Super+/ and Super+Alt+/ scale keys, only when you choose to take them
+- `~/.config/omarchy/shell.json` — swaps in the Screens workspace widget, only when you turn workspace names on
 - `~/.local/state/im0001gt.screens/` — profiles, backups, Pixel Care settings (`bar-care.json`), workspace names and icons (`workspaces.json`), and the restore helper
 
 ## Requirements
