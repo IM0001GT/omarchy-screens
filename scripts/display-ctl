@@ -19,8 +19,13 @@ Commands:
   release-workspaces  drop workspace pins; keep names and monitor lines
   idle off|on|notice
   backup-original    snapshot stock files once, before Screens writes them
-  restore-original   put those first snapshots back and reload Hyprland
-  claim              backup leftover config, take over monitors.lua, restore scale keys, install workspaces plugin
+  restore-original [--discard-later-edits]  put the first snapshots back
+  claim              report only (kept for older panels); never writes
+  inspect            read-only diagnosis: files, hashes, rules, other managers
+  plan <json>        what Apply would write and which rules it outranks
+  consent grant [hash] | revoke   allow or stop writes to monitors.lua
+  release            remove only the Screens block and its own resources
+  verify-backups     check every backup against its recorded sha256
   recover-internal   re-enable the laptop panel if it is the last remaining output
   conflicts [check|unmanage|remove|keep]  hyprmoncfg / HyprMod handoff
   bar-care <key> <value>  persist bar dim / hover lift
@@ -30,7 +35,11 @@ Commands:
 
 from __future__ import annotations
 
+import contextlib
+import difflib
+import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -57,6 +66,10 @@ CTL_PATH = os.path.abspath(__file__)
 MANAGED_BEGIN = "-- BEGIN im0001gt.screens"
 MANAGED_END = "-- END im0001gt.screens"
 STAMPED_BACKUP_GLOB = "monitors.lua.[0-9]*"
+# Config safety: one lock for every write Screens makes and a manifest of
+# verified backups.
+TOGGLES_HYPR_DIR = os.path.expanduser("~/.local/state/omarchy/toggles/hypr")
+OMARCHY_PLUGINS_DIR = os.path.expanduser("~/.config/omarchy/plugins")
 WORKSPACE_COUNT = 10
 WORKSPACE_TOTAL_CAP = 99
 WORKSPACES_PER_SCREEN = 10
@@ -756,6 +769,7 @@ def snapshot():
         "pendingRevert": store.get("pendingRevert") or None,
         "scaleKeys": public_scale_keys(store.get("scaleKeys")),
         "placeholder": saw_placeholder,
+        "safety": safety_summary(store),
     }
 
 
@@ -837,6 +851,15 @@ def load_store():
             pending = data.get("pendingRevert")
             if isinstance(pending, dict):
                 store["pendingRevert"] = pending
+            consent = data.get("consent")
+            if isinstance(consent, dict):
+                store["consent"] = consent
+            managed = data.get("managedBlock")
+            if isinstance(managed, dict):
+                store["managedBlock"] = managed
+            conflict = data.get("lastConflict")
+            if isinstance(conflict, dict):
+                store["lastConflict"] = conflict
     except (OSError, json.JSONDecodeError):
         pass
     if "barCare" not in store:
@@ -1486,6 +1509,15 @@ def monitors_lua_needs_rewrite(text):
     return False
 
 
+def try_write_monitors_lua(monitors, placeholder=False, reason="auto"):
+    """Background writes (recovery) never raise: no consent or a conflict means skip."""
+    try:
+        tx = write_monitors_tx(monitors, placeholder=placeholder, reason=reason)
+    except SafetyError:
+        return False
+    return bool(tx and tx.get("changed"))
+
+
 def recover_internal(quiet=False):
     drm_names = drm_connected_names()
     if not should_recover_internal(drm_names):
@@ -1520,8 +1552,7 @@ def recover_internal(quiet=False):
                     if ref and ref not in have:
                         needs_write = True
                         break
-            if needs_write:
-                write_monitors_lua(prepared)
+            if needs_write and try_write_monitors_lua(prepared, reason="recover-internal"):
                 reload_hypr()
                 live_ids = {
                     monitor_identity(m) for m in monitors if monitor_identity(m)
@@ -1533,8 +1564,10 @@ def recover_internal(quiet=False):
             if not quiet:
                 print(json.dumps(snapshot(), separators=(",", ":")))
             return 0
-    write_monitors_lua(monitors, placeholder=placeholder)
-    reload_hypr()
+    # Without the user's go-ahead Screens only lifts Omarchy's own overlay
+    # (done above); monitors.lua is left as it is.
+    if try_write_monitors_lua(monitors, placeholder=placeholder, reason="recover-internal"):
+        reload_hypr()
     for name in drm_names:
         if not is_internal_panel(name):
             continue
@@ -1592,9 +1625,9 @@ def monitor_lua(mon, used_desc):
             mon.get("scale") if mon.get("scale") not in (None, "") else 1
         )),
     ]
-    transform = clean_int(mon.get("transform"), 0, 7, 0)
-    if transform:
-        fields.append("transform = %d" % transform)
+    # Always written: hl.monitor merges into an earlier rule with the same
+    # output string, so leaving it out would inherit a user's rotation.
+    fields.append("transform = %d" % clean_int(mon.get("transform"), 0, 7, 0))
     # Persist the integer even when 0. hyprctl often reports VRR as a boolean.
     fields.append("vrr = %d" % clean_int(mon.get("vrr"), 0, 3, 0))
     mode = hdr_mode(mon)
@@ -1918,9 +1951,11 @@ def preserved_workspace_rule_lines():
     return kept
 
 
-def managed_block_lines(monitors):
+def managed_block_lines(monitors, include_fallback=True, gdk_line=None):
     used = set()
     inner = [MANAGED_BEGIN]
+    if gdk_line:
+        inner.append(gdk_line)
     for mon in monitors:
         if is_dummy_monitor(mon):
             continue
@@ -1928,7 +1963,12 @@ def managed_block_lines(monitors):
             line = monitor_lua(mon, used)
             if line:
                 inner.append(line)
-    inner.append('hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })')
+    # A rule for output "" only applies to a display no other rule names
+    # (MonitorRuleManager::get falls back to the first rule with an empty name),
+    # and hl.monitor merges into an existing rule with the same output string.
+    # When the user already has one, writing ours would quietly change it.
+    if include_fallback:
+        inner.append('hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })')
     max_vrr = 0
     for mon in monitors:
         if mon.get("enabled", True):
@@ -2796,7 +2836,20 @@ def restore_stock_file(dest, src, present):
         return False
 
 
-def restore_original():
+def restore_original(discard_later_edits=False):
+    # Putting the first-install copy back throws away every edit made since.
+    # Refuse when monitors.lua is not what Screens last wrote, unless asked;
+    # `release` is the way to leave while keeping those edits.
+    current = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+    last = (load_store().get("managedBlock") or {}).get("fileHash")
+    if current and not discard_later_edits and last and sha256_text(current) != last:
+        print(
+            "restore-original: monitors.lua changed after Screens last wrote it. "
+            "Use `display-ctl release` to remove only the Screens block, or "
+            "`restore-original --discard-later-edits` to go back to the first copy.",
+            file=sys.stderr,
+        )
+        return 3
     ensure_stock_backups()
     orig = originals_dir()
     manifest = load_originals_manifest()
@@ -3003,36 +3056,742 @@ def lua_has_dummy_output(text):
     return False
 
 
-def write_monitors_lua(monitors, gdk=None, placeholder=False):
+# ---------------------------------------------------------------------------
+# Config safety
+#
+# Screens owns exactly one block in monitors.lua, between MANAGED_BEGIN and
+# MANAGED_END. Everything outside it belongs to the user and is never
+# rewritten. The block is appended after the user's rules: Hyprland keeps one
+# rule per output string, and MonitorRuleManager::get walks the rules from the
+# last one added, so the later rule for a display wins (Hyprland 0.56.2,
+# src/config/shared/monitor/MonitorRuleManager.cpp, add() and get()).
+#
+# Nothing is written until the user allows it. Every write runs under one
+# lock, checks the file still holds what the caller saw, refuses a block that
+# was edited outside Screens, makes a backup it reads back and hashes, and
+# records the hash of the block it wrote so a revert never overwrites someone
+# else's change.
+# ---------------------------------------------------------------------------
+
+
+class SafetyError(Exception):
+    def __init__(self, code, message, details=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    def public(self):
+        return {"code": self.code, "message": self.message, "details": self.details}
+
+
+def sha256_text(text):
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+_lock_depth = {"n": 0, "fd": None}
+
+
+@contextlib.contextmanager
+def screens_lock(timeout=15.0):
+    """Process-wide exclusive lock; re-entrant inside one display-ctl run."""
+    if _lock_depth["n"]:
+        _lock_depth["n"] += 1
+        try:
+            yield
+        finally:
+            _lock_depth["n"] -= 1
+        return
+    ensure_private_dir(BACKUP_DIR)
+    fd = os.open(os.path.join(BACKUP_DIR, "lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | _nofollow_flag(), 0o600)
+    try:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise SafetyError("busy", "Another Screens operation is still running. Try again.")
+                time.sleep(0.05)
+        _lock_depth["n"] = 1
+        _lock_depth["fd"] = fd
+        try:
+            yield
+        finally:
+            _lock_depth["n"] = 0
+            _lock_depth["fd"] = None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def split_managed(text):
+    """Return (before, block, after). block is None when there is none.
+
+    Raise SafetyError when the markers are duplicated, half present, or out of
+    order: Screens cannot tell which lines it owns, so it must not touch them.
+    """
+    text = text or ""
+    begins = text.count(MANAGED_BEGIN)
+    ends = text.count(MANAGED_END)
+    if begins == 0 and ends == 0:
+        return text, None, ""
+    if begins != 1 or ends != 1:
+        raise SafetyError(
+            "block_damaged",
+            "monitors.lua has %d Screens start markers and %d end markers. "
+            "Screens will not edit it until there is exactly one block." % (begins, ends),
+        )
+    start = text.index(MANAGED_BEGIN)
+    end_at = text.index(MANAGED_END)
+    if end_at < start:
+        raise SafetyError("block_damaged", "The Screens block in monitors.lua ends before it starts.")
+    if start and text[start - 1] != "\n":
+        raise SafetyError("block_damaged", "The Screens start marker is not on its own line.")
+    end = end_at + len(MANAGED_END)
+    if text[end:end + 1] == "\n":
+        end += 1
+    return text[:start], text[start:end], text[end:]
+
+
+def consent_state(store=None):
+    """granted, legacy (an earlier Screens already manages the file), or none."""
+    store = store if store is not None else load_store()
+    consent = store.get("consent") or {}
+    if consent.get("monitors"):
+        return "granted"
+    if store.get("claimedMonitors") and MANAGED_BEGIN in read_text(MONITORS_LUA):
+        return "legacy"
+    return "none"
+
+
+def grant_consent(expect_hash=""):
+    with screens_lock():
+        current = read_text(MONITORS_LUA)
+        if expect_hash and sha256_text(current) != expect_hash:
+            raise SafetyError(
+                "changed_externally",
+                "monitors.lua changed after you reviewed the plan. Review it again.",
+            )
+        store = load_store()
+        store["consent"] = {
+            "monitors": True,
+            "at": time.time(),
+            "fileHash": sha256_text(current),
+        }
+        save_store(store)
+
+
+def revoke_consent():
+    with screens_lock():
+        store = load_store()
+        store["consent"] = {"monitors": False, "at": time.time()}
+        store["claimedMonitors"] = False
+        save_store(store)
+
+
+def check_block_owned(block, store=None):
+    if block is None:
+        return
+    store = store if store is not None else load_store()
+    record = store.get("managedBlock") or {}
+    expected = record.get("hash")
+    if expected and sha256_text(block) != expected:
+        raise SafetyError(
+            "block_edited",
+            "The Screens block in monitors.lua was edited outside Screens. "
+            "Screens will not overwrite it. Move your edits outside the block, "
+            "or remove the block, then refresh.",
+        )
+
+
+def has_fallback_rule(text):
+    code = _lua_code_text(text or "")
+    return bool(re.search(r'hl\.monitor\s*\(\s*\{[^}]*output\s*=\s*""', code, re.S))
+
+
+def has_gdk_scale(text):
+    return "GDK_SCALE" in _lua_code_text(text or "")
+
+
+def compose_monitors_text(existing, monitors, gdk=None):
+    """Return (text, new_block, old_block). Never changes lines outside the block."""
+    before, block, after = split_managed(existing)
+    outside = before + after
+    gdk_line = None
+    if gdk is not None or not has_gdk_scale(outside):
+        value = gdk if gdk is not None else gdk_from_monitors(monitors, "2")
+        gdk_line = 'hl.env("GDK_SCALE", %s)' % lua_str(str(value))
+    inner = managed_block_lines(
+        monitors,
+        include_fallback=not has_fallback_rule(outside),
+        gdk_line=gdk_line,
+    )
+    new_block = "\n".join(inner) + "\n"
+    if block is None:
+        base = existing.rstrip("\n")
+        text = (base + "\n\n" if base else "") + new_block
+    else:
+        text = before + new_block + after
+    return text, new_block, block
+
+
+def remove_block_text(text):
+    before, block, after = split_managed(text)
+    if block is None:
+        return text
+    head = before.rstrip("\n")
+    tail = after.lstrip("\n")
+    if head and tail:
+        return head + "\n" + tail
+    if head:
+        return head + "\n"
+    return tail
+
+
+def lua_syntax_error(text):
+    """Syntax-check generated Lua with luac when it is installed."""
+    luac = which("luac") or which("luac5.4")
+    if not luac:
+        return ""
+    try:
+        out = subprocess.run(
+            [luac, "-p", "-"], input=text, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if out.returncode == 0:
+        return ""
+    return (out.stderr or out.stdout or "syntax error").strip()
+
+
+def backup_manifest_path():
+    return os.path.join(BACKUP_DIR, "backups.json")
+
+
+def load_backup_manifest():
+    try:
+        with open(backup_manifest_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"version": 1, "entries": []}
+
+
+def save_backup_manifest(data):
+    write_private_file(backup_manifest_path(), json.dumps(data, indent=2) + "\n")
+
+
+def verified_backup(source_path, content, reason):
+    """Copy content aside, read it back, and record its sha256. Raise on mismatch."""
+    ensure_private_dir(BACKUP_DIR)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = os.path.basename(source_path)
+    name = "%s.%s.%s" % (base, stamp, os.urandom(3).hex())
+    dest = os.path.join(BACKUP_DIR, name)
+    write_private_file(dest, content)
+    digest = sha256_text(content)
+    if sha256_text(read_text(dest)) != digest:
+        raise SafetyError("backup_failed", "The backup of %s could not be verified. Nothing was written." % base)
+    manifest = load_backup_manifest()
+    manifest["entries"].append({
+        "file": name,
+        "source": source_path,
+        "sha256": digest,
+        "size": len(content.encode("utf-8")),
+        "reason": str(reason or ""),
+        "at": time.time(),
+    })
+    # Keep the newest backups of each source; drop older files with their entries.
+    keep = []
+    by_source = {}
+    for entry in reversed(manifest["entries"]):
+        n = by_source.get(entry.get("source"), 0)
+        if n < 12:
+            keep.append(entry)
+            by_source[entry.get("source")] = n + 1
+        else:
+            try:
+                unlink_private(os.path.join(BACKUP_DIR, os.path.basename(entry.get("file") or "")))
+            except OSError:
+                pass
+    manifest["entries"] = list(reversed(keep))
+    save_backup_manifest(manifest)
+    return {"file": dest, "sha256": digest}
+
+
+def verify_backups():
+    manifest = load_backup_manifest()
+    results = []
+    for entry in manifest["entries"]:
+        path = os.path.join(BACKUP_DIR, os.path.basename(entry.get("file") or ""))
+        if not os.path.isfile(path):
+            status = "missing"
+        elif sha256_text(read_text(path)) == entry.get("sha256"):
+            status = "ok"
+        else:
+            status = "mismatch"
+        results.append({"file": path, "source": entry.get("source"), "status": status,
+                        "sha256": entry.get("sha256"), "reason": entry.get("reason")})
+    return {"ok": all(r["status"] == "ok" for r in results), "backups": results}
+
+
+def file_mode(path, default=0o644):
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return default
+
+
+def commit_monitors_text(existing, text, new_block, reason):
+    """Write text over monitors.lua if it still holds existing. Caller holds the lock."""
+    if text == existing:
+        return None
+    error = lua_syntax_error(text)
+    if error:
+        raise SafetyError("lua_syntax", "The generated monitors.lua does not parse: %s" % error)
+    backup = verified_backup(MONITORS_LUA, existing, reason) if existing else None
+    if read_text(MONITORS_LUA) != existing:
+        raise SafetyError("changed_externally", "monitors.lua changed while Screens was saving. Nothing was written.")
+    write_private_file(MONITORS_LUA, text, mode=file_mode(MONITORS_LUA))
+    if read_text(MONITORS_LUA) != text:
+        raise SafetyError("write_failed", "monitors.lua did not read back as written.")
+    store = load_store()
+    if new_block is None:
+        store["managedBlock"] = {}
+    else:
+        store["managedBlock"] = {
+            "hash": sha256_text(new_block),
+            "fileHash": sha256_text(text),
+            "at": time.time(),
+        }
+    save_store(store)
+    return backup
+
+
+def write_monitors_tx(monitors, gdk=None, placeholder=False, expect_hash=None, reason="apply"):
+    """Write the Screens block. Return a transaction record, or None if nothing to write."""
     monitors = prepare_monitors_for_write(monitors, restore_geometry=placeholder)
     if not monitors:
-        return ""
-    existing = ""
-    if os.path.isfile(MONITORS_LUA):
-        with open(MONITORS_LUA, encoding="utf-8") as fh:
-            existing = fh.read()
-    if gdk is None:
-        if re.search(r"omarchy_gdk_scale\s*=", existing or ""):
-            gdk = read_gdk_scale(existing)
+        return None
+    with screens_lock():
+        store = load_store()
+        if consent_state(store) == "none":
+            raise SafetyError(
+                "consent_required",
+                "Screens has not been allowed to edit monitors.lua yet.",
+            )
+        existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+        if expect_hash and sha256_text(existing) != expect_hash:
+            raise SafetyError(
+                "changed_externally",
+                "monitors.lua changed since Screens last read it. Refresh, then apply again.",
+            )
+        ensure_original_backup(existing)
+        text, new_block, old_block = compose_monitors_text(existing, monitors, gdk)
+        check_block_owned(old_block, store)
+        backup = commit_monitors_text(existing, text, new_block, reason)
+        return {
+            "before": existing,
+            "after": text,
+            "oldBlock": old_block,
+            "newBlock": new_block,
+            "changed": text != existing,
+            "backup": backup,
+        }
+
+
+def write_monitors_lua(monitors, gdk=None, placeholder=False, expect_hash=None, reason="apply"):
+    """Write the Screens block and return the new file text ("" if nothing)."""
+    tx = write_monitors_tx(monitors, gdk=gdk, placeholder=placeholder, expect_hash=expect_hash, reason=reason)
+    return tx["after"] if tx else ""
+
+
+def restore_block(pending):
+    """Undo an Apply without touching anything Screens did not write.
+
+    Like ScreenHub's resolve() (MIT, (c) 2026 oxrapzz / FlipZ3ro), a revert only
+    happens when the file still holds what Screens wrote; here the check is on
+    the Screens block alone, so edits outside it during a preview survive.
+
+    Returns "reverted", "conflict", or "nothing".
+    """
+    with screens_lock():
+        current = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+        try:
+            before, block, after = split_managed(current)
+        except SafetyError:
+            return "conflict"
+        after_hash = pending.get("afterBlockHash")
+        if not after_hash or block is None or sha256_text(block) != after_hash:
+            return "conflict"
+        before_text = pending.get("beforeText")
+        if (
+            isinstance(before_text, str)
+            and pending.get("afterOutsideHash") == sha256_text(before + after)
+        ):
+            # Nothing outside the block changed during the preview: put the
+            # file back byte for byte.
+            text = before_text
+            try:
+                _, old_block, _ = split_managed(text)
+            except SafetyError:
+                old_block = None
         else:
-            gdk = gdk_from_monitors(monitors, "2")
-    inner = managed_block_lines(monitors)
-    block = "\n".join(inner) + "\n"
-    spliced = splice_managed(existing, block)
-    if leftover_outside_managed(existing) or spliced is None:
-        text = render_lua(monitors, gdk)
-    else:
-        text = spliced
-        text = re.sub(
-            r"local omarchy_gdk_scale = [0-9.]+",
-            "local omarchy_gdk_scale = %s" % gdk,
-            text,
-            count=1,
-        )
-    ensure_original_backup(existing)
-    backup_file(MONITORS_LUA)
-    write_private_file(MONITORS_LUA, text)
-    return text
+            old_block = pending.get("beforeBlock")
+            if isinstance(old_block, str):
+                text = before + old_block + after
+            else:
+                text = remove_block_text(current)
+                old_block = None
+        if text == current:
+            return "nothing"
+        commit_monitors_text(current, text, old_block, "revert")
+        return "reverted"
+
+
+def release_monitors_block():
+    """Remove only the Screens block. Returns a status string."""
+    with screens_lock():
+        current = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+        _, block, _ = split_managed(current)
+        if block is None:
+            return "absent"
+        check_block_owned(block)
+        commit_monitors_text(current, remove_block_text(current), None, "release")
+        return "removed"
+
+
+def mode_dims(mode_id):
+    parsed = parse_mode(mode_id)
+    if not parsed:
+        return None
+    return parsed["width"], parsed["height"], parsed["refresh"]
+
+
+def advertised_mode_ids(live_mon):
+    return {p["id"] for p in (parse_mode(x) for x in live_mon.get("availableModes") or []) if p}
+
+
+def validate_modes(monitors, live_raw, drm_names=None):
+    """Reject an enabled display whose mode the display does not advertise."""
+    by_name = {m.get("name"): m for m in live_raw or []}
+    errors = []
+    for mon in monitors:
+        if not mon.get("enabled", True) or is_dummy_monitor(mon):
+            continue
+        name = mon.get("name") or ""
+        live = by_name.get(name)
+        mode = mon.get("mode") or "preferred"
+        if not live:
+            # Detect can list a connector DRM sees but Hyprland has not set up.
+            # Turning it on is allowed only at the mode its EDID prefers.
+            if mode != "preferred" or name not in (drm_names if drm_names is not None else drm_connected_names()):
+                errors.append({"monitor": name, "problem": "not connected", "requested": mode})
+            continue
+        if mode == "preferred" or mon.get("mirror"):
+            continue
+        advertised = advertised_mode_ids(live)
+        if not advertised:
+            if mode != current_mode_id(live):
+                errors.append({"monitor": name, "problem": "reports no modes; only its current mode can be kept",
+                               "requested": mode})
+            continue
+        if mode not in advertised:
+            errors.append({"monitor": name, "problem": "mode not advertised by this display",
+                           "requested": mode})
+    return errors
+
+
+def clean_scales_for(monitors):
+    """Round each scale to one Hyprland accepts for that mode, as Omarchy does."""
+    for mon in monitors:
+        dims = mode_dims(mon.get("mode") or "")
+        if not dims or not mon.get("enabled", True):
+            continue
+        try:
+            mon["scale"] = float(hypr_clean_scale(mon.get("scale") or 1, dims[0], dims[1]))
+        except (TypeError, ValueError):
+            pass
+    return monitors
+
+
+RULE_FIELD_RE = re.compile(r'(\w+)\s*=\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^,}\s]+)')
+KNOWN_MANAGERS = (
+    ("oxrapzz.screenhub", "ScreenHub plugin", "writes its own block into monitors.lua"),
+    ("io.github.onatvural.screen-comfort", "Screen Comfort plugin",
+     "writes monitor positions to toggles/hypr/arrangement-screen-comfort.lua, which loads after monitors.lua"),
+)
+
+
+def parse_monitor_rules(text):
+    """hl.monitor calls outside comments, with line numbers and literal fields."""
+    code = _lua_code_text(text or "")
+    rules = []
+    for m in re.finditer(r"hl\.monitor\s*\(\s*\{(.*?)\}\s*\)", code, re.S):
+        body = m.group(1)
+        fields = {}
+        for f in RULE_FIELD_RE.finditer(body):
+            value = f.group(2)
+            if value[:1] in "\"'":
+                value = value[1:-1]
+            fields[f.group(1)] = value
+        rules.append({
+            "line": code.count("\n", 0, m.start()) + 1,
+            "output": fields.get("output", ""),
+            "fields": fields,
+            "text": " ".join(m.group(0).split())[:240],
+        })
+    return rules
+
+
+def selector_matches(selector, live_mon):
+    """MonitorRuleManager semantics: desc: is a prefix match, otherwise the connector."""
+    if selector.startswith("desc:"):
+        want = selector[5:].strip()
+        return bool(want) and str(live_mon.get("description") or "").startswith(want)
+    return bool(selector) and selector == live_mon.get("name")
+
+
+def foreign_rules(text, live_raw):
+    before, _, after = split_managed(text)
+    rules = parse_monitor_rules(before + after)
+    for rule in rules:
+        rule["matches"] = [m.get("name") for m in live_raw or [] if selector_matches(rule["output"], m)]
+        rule["fallback"] = rule["output"] == ""
+    return rules
+
+
+def other_managers():
+    found = []
+    for plugin_id, label, why in KNOWN_MANAGERS:
+        if os.path.isdir(os.path.join(OMARCHY_PLUGINS_DIR, plugin_id)):
+            found.append({"name": label, "where": os.path.join(OMARCHY_PLUGINS_DIR, plugin_id), "why": why})
+    if "BEGIN MONITOR STUDIO" in read_text(MONITORS_LUA):
+        found.append({"name": "ScreenHub block", "where": MONITORS_LUA,
+                      "why": "monitors.lua has a ScreenHub (MONITOR STUDIO) block"})
+    try:
+        names = sorted(os.listdir(TOGGLES_HYPR_DIR))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".lua") or name.startswith("internal-monitor-"):
+            continue
+        path = os.path.join(TOGGLES_HYPR_DIR, name)
+        if parse_monitor_rules(read_text(path)):
+            found.append({"name": name, "where": path,
+                          "why": "loads after monitors.lua, so its hl.monitor rules win over Screens"})
+    for tool, conf in (("kanshi", "~/.config/kanshi/config"), ("shikane", "~/.config/shikane/config.toml")):
+        if process_named(tool) or os.path.isfile(os.path.expanduser(conf)):
+            found.append({"name": tool, "where": os.path.expanduser(conf),
+                          "why": "applies output layouts over wlr-output-management, which overrides config rules"})
+    return found
+
+
+def block_status(text, store):
+    try:
+        _, block, _ = split_managed(text)
+    except SafetyError as exc:
+        return {"status": "damaged", "message": exc.message}
+    if block is None:
+        return {"status": "absent"}
+    try:
+        check_block_owned(block, store)
+    except SafetyError as exc:
+        return {"status": "edited", "message": exc.message}
+    return {"status": "ok"}
+
+
+def describe_file(path):
+    exists = os.path.isfile(path)
+    text = read_text(path) if exists else ""
+    return {
+        "path": path,
+        "exists": exists,
+        "sha256": sha256_text(text) if exists else "",
+        "size": len(text.encode("utf-8")) if exists else 0,
+        "managedBlock": MANAGED_BEGIN in text,
+    }
+
+
+def inspect_environment():
+    """Read-only diagnosis. Writes nothing, starts nothing, reloads nothing."""
+    store = load_store()
+    text = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+    live_raw = hypr_json(["monitors", "all"]) or []
+    try:
+        rules = foreign_rules(text, live_raw)
+    except SafetyError:
+        rules = parse_monitor_rules(text)
+    live = []
+    for m in live_raw:
+        live.append({
+            "name": m.get("name") or "",
+            "description": m.get("description") or "",
+            "mode": current_mode_id(m),
+            "refresh": m.get("refreshRate"),
+            "advertised": len(advertised_mode_ids(m)),
+            "enabled": not m.get("disabled"),
+        })
+    pending = store.get("pendingRevert")
+    return {
+        "consent": consent_state(store),
+        "files": [describe_file(p) for p in (MONITORS_LUA, BINDINGS_LUA, SHELL_JSON)],
+        "configHash": sha256_text(text),
+        "block": block_status(text, store),
+        "foreignRules": rules,
+        "managers": other_managers(),
+        "conflict": public_conflict(detect_conflicts()),
+        "pendingRevert": bool(pending),
+        "lastConflict": store.get("lastConflict") or None,
+        "live": live,
+    }
+
+
+def safety_summary(store=None):
+    store = store if store is not None else load_store()
+    text = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+    try:
+        rules = len(parse_monitor_rules(split_managed(text)[0] + split_managed(text)[2]))
+    except SafetyError:
+        rules = len(parse_monitor_rules(text))
+    return {
+        "consent": consent_state(store),
+        "configHash": sha256_text(text),
+        "block": block_status(text, store),
+        "foreignRuleCount": rules,
+        "managers": other_managers(),
+        "lastConflict": store.get("lastConflict") or None,
+    }
+
+
+def build_plan(monitors, existing=None):
+    """What Apply would write, and which of the user's rules it outranks."""
+    if existing is None:
+        existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+    live_raw = hypr_json(["monitors", "all"]) or []
+    plan = {
+        "configHash": sha256_text(existing),
+        "files": [],
+        "overridden": [],
+        "inherited": [],
+        "kept": [],
+        "managers": other_managers(),
+        "diff": [],
+        "blocked": None,
+    }
+    prepared = prepare_monitors_for_write(monitors)
+    try:
+        text, new_block, old_block = compose_monitors_text(existing, prepared)
+        check_block_owned(old_block)
+        rules = foreign_rules(existing, live_raw)
+    except SafetyError as exc:
+        plan["blocked"] = exc.public()
+        return plan
+    ours = parse_monitor_rules(new_block)
+    ours_by_output = {r["output"]: r for r in ours}
+    for rule in rules:
+        targets = []
+        for ours_rule in ours:
+            if not ours_rule["output"]:
+                continue
+            hits = [m for m in live_raw if selector_matches(ours_rule["output"], m)]
+            if any(m.get("name") in rule["matches"] for m in hits):
+                targets.append(ours_rule["output"])
+        entry = {"line": rule["line"], "output": rule["output"], "text": rule["text"]}
+        if rule["output"] in ours_by_output:
+            extra = sorted(set(rule["fields"]) - set(ours_by_output[rule["output"]]["fields"]))
+            if extra:
+                plan["inherited"].append(dict(entry, fields=extra))
+        if targets:
+            plan["overridden"].append(dict(entry, by=targets))
+        else:
+            plan["kept"].append(entry)
+    plan["files"].append({
+        "path": MONITORS_LUA,
+        "action": "replace the Screens block" if old_block is not None else "append a Screens block at the end",
+        "sha256": sha256_text(existing),
+        "outsideUnchanged": True,
+    })
+    diff = difflib.unified_diff(
+        existing.splitlines(), text.splitlines(), "monitors.lua", "monitors.lua (after Apply)", lineterm=""
+    )
+    plan["diff"] = list(diff)[:400]
+    return plan
+
+
+def release_all():
+    """Remove what Screens added. Keep every edit the user made since."""
+    report = {"monitors": "absent", "bindings": "absent", "brightnessLink": "absent", "manual": []}
+    with screens_lock():
+        report["monitors"] = release_monitors_block()
+        text = read_text(BINDINGS_LUA) if os.path.isfile(BINDINGS_LUA) else ""
+        if MANAGED_BEGIN in text:
+            before, block, after = split_managed_any(text)
+            if block is not None and CTL_PATH in block or (block is not None and "Monitor scaling" in block):
+                verified_backup(BINDINGS_LUA, text, "release")
+                stripped = remove_block_any(text)
+                write_private_file(BINDINGS_LUA, stripped, mode=file_mode(BINDINGS_LUA))
+                report["bindings"] = "removed"
+            else:
+                report["bindings"] = "kept: the Screens block there does not look like Screens' scale keys"
+        if os.path.islink(BRIGHTNESS_LINK):
+            target = os.readlink(BRIGHTNESS_LINK)
+            if "im0001gt.screens" in target:
+                unlink_private(BRIGHTNESS_LINK)
+                report["brightnessLink"] = "removed"
+            else:
+                report["brightnessLink"] = "kept: it is not Screens' link"
+        shell = read_text(SHELL_JSON) if os.path.isfile(SHELL_JSON) else ""
+        if OUR_WS_WIDGET in shell:
+            report["manual"].append(
+                "shell.json still lists %s. Run: omarchy plugin disable %s && "
+                "omarchy plugin enable %s --section left" % (OUR_WS_WIDGET, OUR_WS_WIDGET, STOCK_WS_WIDGET)
+            )
+        store = load_store()
+        store["consent"] = {"monitors": False, "at": time.time()}
+        store["claimedMonitors"] = False
+        store["pendingRevert"] = None
+        save_store(store)
+    if report["monitors"] == "removed" or report["bindings"] == "removed":
+        reload_hypr()
+    return report
+
+
+def split_managed_any(text):
+    try:
+        return split_managed(text)
+    except SafetyError:
+        return text, None, ""
+
+
+def remove_block_any(text):
+    try:
+        return remove_block_text(text)
+    except SafetyError:
+        return text
+
+
+def emit(payload, code):
+    print(json.dumps(payload, separators=(",", ":")))
+    return code
+
+
+def emit_error(error, code, extra=None):
+    """Print a snapshot with the error so the panel can show it."""
+    try:
+        data = snapshot()
+    except Exception:  # noqa: BLE001 - the error matters more than the snapshot
+        data = {"monitors": []}
+    data["error"] = error.public() if isinstance(error, SafetyError) else error
+    if extra:
+        data.update(extra)
+    msg = data["error"].get("message") if isinstance(data["error"], dict) else str(data["error"])
+    print(msg, file=sys.stderr)
+    return emit(data, code)
 
 
 def process_named(name):
@@ -3795,47 +4554,17 @@ def scale_step(requested):
 
 
 def claim_monitors(force=False):
-    existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
-    ensure_original_backup(existing)
-    places = prepare_workspaces_for_shell()
-    bindings_changed = maybe_install_scale_bindings()
-    store = load_store()
-    conflicts = detect_conflicts()
-    leftover = leftover_outside_managed(existing)
-    should_write = (
-        force
-        or leftover
-        or not looks_managed(existing)
-        or not store.get("claimedMonitors")
-        or monitors_lua_needs_rewrite(existing)
-    )
-    wrote = False
-    if should_write and not conflicts.get("blocking"):
-        data = snapshot()
-        monitors = data.get("monitors") or []
-        if monitors:
-            recover_last_internal(monitors)
-            write_monitors_lua(monitors, placeholder=bool(data.get("placeholder")))
-            sync_internal_overlay(monitors)
-            wrote = True
-        store = load_store()
-        store["claimedMonitors"] = True
-        save_store(store)
-    elif not conflicts.get("blocking"):
-        store["claimedMonitors"] = True
-        save_store(store)
-        recover_internal(quiet=True)
-    released = bool(places.get("released"))
-    if wrote or bindings_changed or released:
-        reload_hypr()
-    return {
-        "ok": True,
-        "wrote": wrote,
-        "original": os.path.isfile(ORIGINAL_BACKUP),
-        "bindings": True,
-        "conflict": public_conflict(conflicts),
-        "claimedMonitors": True if not conflicts.get("blocking") else bool(store.get("claimedMonitors")),
-    }
+    """Kept for older panels that still call it on startup.
+
+    It used to rewrite monitors.lua, bindings.lua and shell.json the moment the
+    plugin loaded. It now only reports what it finds; writing needs the user's
+    go-ahead (`consent grant`) and an Apply.
+    """
+    report = inspect_environment()
+    report["ok"] = True
+    report["wrote"] = False
+    report["claimedMonitors"] = report["consent"] != "none"
+    return report
 
 
 def config_errors():
@@ -3886,12 +4615,6 @@ def clear_panel_state():
     return write_panel_state(False, False, 0)
 
 
-def stash_revert_lua(prev_text):
-    if os.path.isfile(REVERT_LUA) or not prev_text:
-        return
-    write_private_file(REVERT_LUA, prev_text)
-
-
 def clear_pending_revert():
     try:
         unlink_private(REVERT_LUA)
@@ -3906,33 +4629,81 @@ def clear_pending_revert():
 
 
 def confirm_layout():
-    store = load_store()
-    pending = store.get("pendingRevert") or {}
-    layout = pending.get("layout") if isinstance(pending, dict) else None
-    if isinstance(layout, list) and layout:
-        commit_layout_entries(store, layout)
-    else:
-        text_px = pending.get("textPx") if isinstance(pending, dict) else None
-        if isinstance(text_px, dict) and text_px:
-            commit_pending_text_px(store, text_px)
-    clear_pending_revert()
-    print(json.dumps(snapshot(), separators=(",", ":")))
-    return 0
+    with screens_lock():
+        store = load_store()
+        pending = store.get("pendingRevert") or {}
+        status = "kept"
+        if isinstance(pending, dict) and pending.get("afterBlockHash"):
+            try:
+                _, block, _ = split_managed(read_text(MONITORS_LUA))
+            except SafetyError:
+                block = None
+            if block is None or sha256_text(block) != pending.get("afterBlockHash"):
+                # Someone changed the block during the preview. Keep stops the
+                # countdown either way; there is nothing Screens can safely
+                # revert to any more.
+                status = "conflict"
+        layout = pending.get("layout") if isinstance(pending, dict) else None
+        if isinstance(layout, list) and layout:
+            commit_layout_entries(store, layout)
+        else:
+            text_px = pending.get("textPx") if isinstance(pending, dict) else None
+            if isinstance(text_px, dict) and text_px:
+                commit_pending_text_px(store, text_px)
+        profile = pending.get("profile") if isinstance(pending, dict) else ""
+        if profile and status == "kept":
+            store = load_store()
+            store["active"] = profile
+            save_store(store)
+        clear_pending_revert()
+    data = snapshot()
+    data["transaction"] = status
+    return emit(data, 0)
 
 
 def revert_layout():
-    if not os.path.isfile(REVERT_LUA):
+    with screens_lock():
         store = load_store()
-        if store.get("pendingRevert"):
-            store["pendingRevert"] = None
+        pending = store.get("pendingRevert")
+        if not isinstance(pending, dict) or not pending:
+            data = snapshot()
+            data["transaction"] = "nothing"
+            return emit(data, 0)
+        if not pending.get("afterBlockHash"):
+            # A preview started by an older Screens: it kept a whole-file copy
+            # and no record of what it wrote, so it cannot prove a revert is
+            # safe. Leave the file alone and say so.
+            status = "conflict"
+        else:
+            try:
+                status = restore_block(pending)
+            except SafetyError as exc:
+                status = "conflict"
+                store = load_store()
+                store["lastConflict"] = {"at": time.time(), "code": exc.code, "message": exc.message}
+                save_store(store)
+        if status == "conflict":
+            store = load_store()
+            store["lastConflict"] = store.get("lastConflict") or {
+                "at": time.time(),
+                "code": "revert_conflict",
+                "message": "monitors.lua changed during the preview, so Screens did not revert it. "
+                           "Your backup is in ~/.local/state/im0001gt.screens/.",
+            }
             save_store(store)
-        print(json.dumps(snapshot(), separators=(",", ":")))
-        return 0
-    copy_private_file(REVERT_LUA, MONITORS_LUA)
-    clear_pending_revert()
-    reload_hypr()
-    print(json.dumps(snapshot(), separators=(",", ":")))
-    return 0
+        clear_pending_revert()
+        if status == "reverted":
+            reload_hypr()
+    data = snapshot()
+    data["transaction"] = status
+    if status == "conflict":
+        data["error"] = {
+            "code": "revert_conflict",
+            "message": "monitors.lua changed during the preview, so Screens did not revert it. "
+                       "Check the layout, or restore a backup from ~/.local/state/im0001gt.screens/.",
+            "details": {},
+        }
+    return emit(data, 0 if status != "conflict" else 5)
 
 
 def pending_revert_due():
@@ -3984,136 +4755,127 @@ def handoff_hyprmoncfg(mode):
     return 0 if not detect_conflicts().get("blocking") else 1
 
 
-def mode_dims(mode_id):
-    parsed = parse_mode(mode_id)
-    if not parsed:
-        return None
-    return parsed["width"], parsed["height"], parsed["refresh"]
+def transaction_record(tx):
+    """What restore_block needs to undo exactly this write."""
+    before, _, after = split_managed(tx["after"])
+    return {
+        "beforeText": tx["before"],
+        "beforeBlock": tx["oldBlock"],
+        "afterBlockHash": sha256_text(tx["newBlock"]),
+        "afterOutsideHash": sha256_text(before + after),
+    }
 
 
-def advertised_mode_ids(live_mon):
-    return {p["id"] for p in (parse_mode(x) for x in live_mon.get("availableModes") or []) if p}
+def rollback(tx):
+    """Undo tx and reload. Returns the restore_block status."""
+    try:
+        status = restore_block(transaction_record(tx))
+    except SafetyError:
+        status = "conflict"
+    if status == "reverted":
+        reload_hypr()
+    return status
 
 
-def validate_modes(monitors, live_raw, drm_names=None):
-    """Reject an enabled display whose mode the display does not advertise."""
-    by_name = {m.get("name"): m for m in live_raw or []}
-    errors = []
-    for mon in monitors:
-        if not mon.get("enabled", True) or is_dummy_monitor(mon):
-            continue
-        name = mon.get("name") or ""
-        live = by_name.get(name)
-        mode = mon.get("mode") or "preferred"
-        if not live:
-            # Detect can list a connector DRM sees but Hyprland has not set up.
-            # Turning it on is allowed only at the mode its EDID prefers.
-            if mode != "preferred" or name not in (drm_names if drm_names is not None else drm_connected_names()):
-                errors.append({"monitor": name, "problem": "not connected", "requested": mode})
-            continue
-        if mode == "preferred" or mon.get("mirror"):
-            continue
-        advertised = advertised_mode_ids(live)
-        if not advertised:
-            if mode != current_mode_id(live):
-                errors.append({"monitor": name, "problem": "reports no modes; only its current mode can be kept",
-                               "requested": mode})
-            continue
-        if mode not in advertised:
-            errors.append({"monitor": name, "problem": "mode not advertised by this display",
-                           "requested": mode})
-    return errors
-
-
-def clean_scales_for(monitors):
-    """Round each scale to one Hyprland accepts for that mode, as Omarchy does."""
-    for mon in monitors:
-        dims = mode_dims(mon.get("mode") or "")
-        if not dims or not mon.get("enabled", True):
-            continue
-        try:
-            mon["scale"] = float(hypr_clean_scale(mon.get("scale") or 1, dims[0], dims[1]))
-        except (TypeError, ValueError):
-            pass
-    return monitors
-
-
-def apply(payload, gdk=None, preview=False):
+def apply(payload, gdk=None, preview=False, profile=""):
     monitors = payload.get("monitors") if isinstance(payload, dict) else None
     if not isinstance(monitors, list) or not monitors:
         print("apply: expected {\"monitors\": [...]}", file=sys.stderr)
         return 2
     conflicts = detect_conflicts()
     if conflicts.get("blocking"):
-        print(
-            conflicts.get("message")
-            or "another display tool is managing the screens",
-            file=sys.stderr,
-        )
-        return 2
+        return emit_error(SafetyError(
+            "other_manager",
+            conflicts.get("message") or "another display tool is managing the screens",
+        ), 2)
+    expect_hash = payload.get("configHash") if isinstance(payload.get("configHash"), str) else None
     known = {clean_connector(m.get("name")) for m in monitors if clean_connector(m.get("name"))}
     monitors = [sanitize_monitor(m, known) for m in monitors]
     enabled = [m for m in monitors if m.get("enabled", True)]
     if not enabled:
-        print("apply: refusing to disable every display", file=sys.stderr)
-        return 2
+        return emit_error(SafetyError("no_display", "Screens will not turn every display off."), 2)
     live_raw = hypr_json(["monitors", "all"])
     if live_raw is None:
-        print("apply: Hyprland did not answer; nothing was written", file=sys.stderr)
-        return 2
+        return emit_error(SafetyError("no_hyprland", "Hyprland did not answer. Nothing was written."), 2)
     bad = validate_modes(monitors, live_raw)
     if bad:
-        print("apply: a display does not advertise the mode you picked: %s" % json.dumps(bad), file=sys.stderr)
-        return 2
+        return emit_error(SafetyError(
+            "mode_not_advertised",
+            "A display does not advertise the mode you picked. Nothing was written.",
+            {"monitors": bad},
+        ), 2)
     clean_scales_for(monitors)
-    prev = ""
-    if os.path.isfile(MONITORS_LUA):
-        with open(MONITORS_LUA, encoding="utf-8") as fh:
-            prev = fh.read()
-    if preview:
-        stash_revert_lua(prev)
-    write_monitors_lua(monitors, gdk=gdk)
-    sync_internal_overlay(monitors)
-    reload_hypr()
-    max_vrr = 0
-    for mon in monitors:
-        if mon.get("enabled", True):
-            max_vrr = max(max_vrr, clean_int(mon.get("vrr"), 0, 3, 0))
-    run([
-        "hyprctl",
-        "eval",
-        "hl.config({ misc = { vrr = %d }, render = { cm_auto_hdr = %d } })"
-        % (max_vrr, auto_hdr_render(monitors)),
-    ])
-    errors = config_errors()
-    if errors:
-        if prev:
-            write_private_file(MONITORS_LUA, prev)
-            reload_hypr()
-        if preview:
-            clear_pending_revert()
-        print(errors, file=sys.stderr)
-        return 1
-    prev_store = load_store()
-    staged_layout = remember_layout(monitors, commit=not preview)
-    if not preview:
-        refresh_active_profile(monitors)
-    wake_new_outputs(monitors, prev_store)
-    if load_store().get("manageWorkspaces"):
-        pin_and_save_plan(monitors)
-    else:
-        write_workspaces_json(False, [], load_store().get("workspaceLayouts") or {})
-    if preview:
-        deadline = time.time() + 20
-        store = load_store()
-        pending = {"deadline": deadline}
-        if isinstance(staged_layout, list) and staged_layout:
-            pending["layout"] = staged_layout
-        store["pendingRevert"] = pending
-        save_store(store)
-        write_panel_state(True, True, deadline)
-    print(json.dumps(snapshot(), separators=(",", ":")))
-    return 0
+    try:
+        with screens_lock():
+            store = load_store()
+            earlier = store.get("pendingRevert") if isinstance(store.get("pendingRevert"), dict) else None
+            if earlier and not earlier.get("afterBlockHash"):
+                earlier = None
+            if earlier and preview:
+                # A second Apply during a preview keeps the first undo point,
+                # so Revert still goes back to the layout before either.
+                _, block, _ = split_managed(read_text(MONITORS_LUA))
+                if block is None or sha256_text(block) != earlier.get("afterBlockHash"):
+                    raise SafetyError(
+                        "changed_externally",
+                        "monitors.lua changed during the preview. Revert or Keep first.",
+                    )
+            tx = write_monitors_tx(monitors, gdk=gdk, expect_hash=expect_hash)
+            if tx is None:
+                return emit_error(SafetyError("nothing_to_write", "No display to write."), 2)
+            sync_internal_overlay(monitors)
+            if tx["changed"]:
+                reload_hypr()
+            max_vrr = 0
+            for mon in monitors:
+                if mon.get("enabled", True):
+                    max_vrr = max(max_vrr, clean_int(mon.get("vrr"), 0, 3, 0))
+            run([
+                "hyprctl",
+                "eval",
+                "hl.config({ misc = { vrr = %d }, render = { cm_auto_hdr = %d } })"
+                % (max_vrr, auto_hdr_render(monitors)),
+            ])
+            errors = config_errors()
+            if errors:
+                status = rollback(tx) if tx["changed"] else "nothing"
+                return emit_error(SafetyError(
+                    "config_errors", "Hyprland reported config errors, so Screens undid the change.",
+                    {"errors": errors, "rollback": status},
+                ), 1)
+            prev_store = load_store()
+            staged_layout = remember_layout(monitors, commit=not preview)
+            if not preview:
+                refresh_active_profile(monitors)
+            wake_new_outputs(monitors, prev_store)
+            if load_store().get("manageWorkspaces"):
+                pin_and_save_plan(monitors)
+            else:
+                write_workspaces_json(False, [], load_store().get("workspaceLayouts") or {})
+            if preview:
+                deadline = time.time() + 20
+                record = transaction_record(tx)
+                if earlier:
+                    record["beforeText"] = earlier.get("beforeText")
+                    record["beforeBlock"] = earlier.get("beforeBlock")
+                pending = dict(record)
+                pending["deadline"] = deadline
+                if profile:
+                    pending["profile"] = profile
+                if isinstance(staged_layout, list) and staged_layout:
+                    pending["layout"] = staged_layout
+                store = load_store()
+                store["pendingRevert"] = pending
+                save_store(store)
+                write_panel_state(True, True, deadline)
+    except SafetyError as exc:
+        extra = {}
+        if exc.code == "consent_required":
+            extra["plan"] = build_plan(monitors)
+        return emit_error(exc, 3, extra)
+    data = snapshot()
+    data["transaction"] = "pending" if preview else "applied"
+    return emit(data, 0)
 
 
 def was_disabled(store, identity):
@@ -4364,11 +5126,19 @@ def strip_workspace_rules_text(text):
 
 def release_workspace_rules(reload=True):
     """Drop Screens workspace pins. Keep monitor lines and workspace names."""
-    existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
-    stripped = strip_workspace_rules_text(existing)
-    changed = stripped != existing
-    if changed:
-        write_private_file(MONITORS_LUA, stripped)
+    changed = False
+    with screens_lock():
+        existing = read_text(MONITORS_LUA) if os.path.isfile(MONITORS_LUA) else ""
+        stripped = strip_workspace_rules_text(existing)
+        if stripped != existing and consent_state() != "none":
+            try:
+                _, block, _ = split_managed(existing)
+                check_block_owned(block)
+                _, new_block, _ = split_managed(stripped)
+                commit_monitors_text(existing, stripped, new_block, "release-workspaces")
+                changed = True
+            except SafetyError:
+                changed = False
     store = load_store()
     data = read_workspaces_json()
     labels = bounded_labels(workspace_labels_from(data))
@@ -5007,7 +5777,44 @@ def main(argv):
         print("backup-original: could not snapshot stock files", file=sys.stderr)
         return 1
     if cmd == "restore-original":
-        return restore_original()
+        return restore_original("--discard-later-edits" in argv[1:])
+    if cmd == "inspect":
+        return emit(inspect_environment(), 0)
+    if cmd == "plan":
+        raw = argv[1] if len(argv) > 1 else sys.stdin.read()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print("plan: bad json: %s" % exc, file=sys.stderr)
+            return 2
+        mons = payload.get("monitors") if isinstance(payload, dict) else None
+        if not isinstance(mons, list):
+            print("plan: expected {\"monitors\": [...]}", file=sys.stderr)
+            return 2
+        known = {clean_connector(m.get("name")) for m in mons if clean_connector(m.get("name"))}
+        return emit(build_plan([sanitize_monitor(m, known) for m in mons]), 0)
+    if cmd == "consent":
+        action = argv[1] if len(argv) > 1 else ""
+        try:
+            if action == "grant":
+                grant_consent(argv[2] if len(argv) > 2 else "")
+            elif action == "revoke":
+                revoke_consent()
+            else:
+                print("consent: grant [config-hash] | revoke", file=sys.stderr)
+                return 2
+        except SafetyError as exc:
+            return emit_error(exc, 3)
+        return emit(snapshot(), 0)
+    if cmd == "release":
+        try:
+            report = release_all()
+        except SafetyError as exc:
+            return emit_error(exc, 3)
+        return emit(report, 0)
+    if cmd == "verify-backups":
+        result = verify_backups()
+        return emit(result, 0 if result["ok"] else 1)
     if cmd == "confirm":
         return confirm_layout()
     if cmd == "panel-state":

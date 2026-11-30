@@ -214,6 +214,7 @@ class WorkspaceHandoff(unittest.TestCase):
         self.ctl.LAYOUTS_DIR = os.path.join(self.tmp.name, "layouts")
         os.makedirs(self.ctl.LAYOUTS_DIR, exist_ok=True)
         self.ctl.reload_hypr = lambda: None
+        self.ctl.consent_state = lambda store=None: "granted"
         self.ctl.save_store({"manageWorkspaces": True, "workspaceLayouts": {"1": "tile"}})
         self.ctl.write_workspaces_json(True, [
             {"name": "eDP-1", "ids": [1, 2, 3, 4, 5]},
@@ -423,6 +424,9 @@ class FreshWrite(unittest.TestCase):
         self.ctl.MONITORS_LUA = os.path.join(self.tmp, "monitors.lua")
         self.ctl.BACKUP_DIR = os.path.join(self.tmp, "state")
         self.ctl.ORIGINAL_BACKUP = os.path.join(self.ctl.BACKUP_DIR, "original-monitors.lua")
+        self.ctl.PROFILES_PATH = os.path.join(self.ctl.BACKUP_DIR, "profiles.json")
+        # These tests cover what a write produces, after the user said yes.
+        self.ctl.consent_state = lambda store=None: "granted"
         leftover = """local omarchy_gdk_scale = 4
 local omarchy_monitor_scale = 4
 hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
@@ -440,7 +444,7 @@ hl.monitor({ output = "eDP-1", mode = "1920x1200@60", position = "0x0", scale = 
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_write_replaces_leftover_and_backs_up(self):
+    def test_write_keeps_user_rules_and_backs_up(self):
         monitors = [{
             "name": "eDP-1",
             "mode": "1920x1200@59.95",
@@ -451,8 +455,10 @@ hl.monitor({ output = "eDP-1", mode = "1920x1200@60", position = "0x0", scale = 
             "vrr": 0,
         }]
         text = self.ctl.write_monitors_lua(monitors)
-        self.assertNotIn("omarchy_monitor_scale", text)
-        self.assertIn("BEGIN im0001gt.screens", text)
+        # Lines outside the Screens block belong to the user and stay.
+        self.assertIn("local omarchy_monitor_scale = 4", text)
+        self.assertIn('scale = omarchy_monitor_scale })', text)
+        self.assertEqual(text.count("BEGIN im0001gt.screens"), 1)
         self.assertIn("eDP-1", text)
         self.assertTrue(os.path.isfile(self.ctl.ORIGINAL_BACKUP))
         with open(self.ctl.ORIGINAL_BACKUP, encoding="utf-8") as fh:
@@ -942,7 +948,9 @@ class ColorAndScale(unittest.TestCase):
         self.assertNotIn("os.execute", line)
         self.assertIn("scale = 1", line)
         self.assertIn('position = "0x0"', line)
-        self.assertNotIn("transform =", line)
+        # Garbage falls back to 0, and 0 is still written: hl.monitor merges into
+        # an earlier rule with the same output, so an omitted field is inherited.
+        self.assertIn("transform = 0", line)
         self.assertIn("vrr = 0", line)
 
     def test_lua_writes_ten_for_sixteen(self):
@@ -1593,6 +1601,7 @@ class PlaceholderOutputs(unittest.TestCase):
         self.ctl.MONITORS_LUA = os.path.join(self.tmp.name, "monitors.lua")
         self.ctl.ORIGINAL_BACKUP = os.path.join(self.tmp.name, "original-monitors.lua")
         self.odyssey = "desc:Samsung Electric Company Odyssey G80SD H1AK500000"
+        self.ctl.consent_state = lambda store=None: "granted"
         self.laptop_id = "desc:Sharp Corporation 0x14CB"
 
     def tearDown(self):
