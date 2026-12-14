@@ -34,7 +34,7 @@ Screens keeps the editor in the bar, follows the theme, and writes Hyprland Lua 
 Plugins run as unsandboxed code inside `omarchy-shell`. Only add repos you trust.
 
 ```bash
-omarchy plugin add https://github.com/IM0001GT/omarchy-screens --enable
+omarchy plugin add https://github.com/JorgeSucre/omarchy-screens --enable
 ```
 
 That places the plugin in `~/.config/omarchy/plugins/im0001gt.screens/` and can drop the widget on the right side of the bar, next to Display.
@@ -132,6 +132,8 @@ omarchy restart shell
 **1.16.0** leaves workspace placement to Omarchy 4.5. Each screen keeps its own 1–10, and Screens no longer writes workspace rules or layout files. Names and icons stay: right-click a number on the bar. A name is at most 48 characters, and an icon is one preset. An existing pin block in `monitors.lua` is removed once; the monitor lines stay.
 
 **1.16.1** follows the theme under Qt 6.12. Palette reads use `Commons.Color`, because Qt's own `Color` type otherwise hides Omarchy's. Bar text waits until the bar exists, so a theme change does not fill the journal. Thanks to [Eidan78](https://github.com/Eidan78) for the report and the patch. The 4.5 workspace handoff runs only when the shell ships `ShellIpc` and `monitor-workspaces.lua`. On an older shell, Screens leaves workspace pins in place, and if 1.16.0 already installed a companion the shell cannot load, that companion comes off the bar and the stock workspace numbers go back. Names and icons still need Omarchy 4.5.
+
+**1.17.0** stands in for Omarchy's Display: enabling Screens takes Display's place on the bar and Super+Ctrl+D, and disabling it puts Display back. Nothing is written to your config before you review the plan and click **Allow and apply**. A preview goes to the running compositor and is undone by a watchdog unless you click Keep. Your edits on each display survive Hyprland refreshes and a refused or rolled-back preview. A display that an earlier preview turned off comes back on. Lua strings escape control characters, so an odd display name can never break `monitors.lua`. State-changing commands are logged to `~/.local/state/im0001gt.screens/ctl.log`.
 
 ## Uninstall
 

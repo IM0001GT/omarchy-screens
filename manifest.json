@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "im0001gt.screens",
   "name": "Screens",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "author": "IM0001GT",
   "license": "MIT",
-  "homepage": "https://github.com/IM0001GT/omarchy-screens",
+  "homepage": "https://github.com/JorgeSucre/omarchy-screens",
   "description": "Display, extended: brightness, text size and scale as in Omarchy's Display panel, plus a snap-to-edge monitor layout with resolution, refresh rate, rotation, HDR, VRR and hardware-aware profiles, tried live with Keep or Revert.",
   "kinds": [
     "bar-widget",

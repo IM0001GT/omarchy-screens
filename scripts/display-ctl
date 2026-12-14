@@ -5847,7 +5847,7 @@ def workspaces_plugin_manifest():
         "version": screens_plugin_version(),
         "author": "IM0001GT",
         "license": "MIT",
-        "homepage": "https://github.com/IM0001GT/omarchy-screens",
+        "homepage": "https://github.com/JorgeSucre/omarchy-screens",
         "description": (
             "Names and icons for each screen's workspaces. "
             "Omarchy places the workspaces."
