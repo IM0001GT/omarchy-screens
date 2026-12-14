@@ -330,6 +330,109 @@ function applyPayload(monitors) {
   return { monitors: out }
 }
 
+// Compare only values that Screens sends to display-ctl. Selector contents,
+// refresh metadata, focus, and array order can change during refresh without
+// constituting an edit.
+function sameLayout(a, b) {
+  var left = applyPayload(a || []).monitors
+  var right = applyPayload(b || []).monitors
+  var byId = function(x, y) {
+    var ax = String(x.identity || x.name || "")
+    var by = String(y.identity || y.name || "")
+    return ax < by ? -1 : ax > by ? 1 : 0
+  }
+  left.sort(byId)
+  right.sort(byId)
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function monitorKey(mon) {
+  return String(mon && (mon.identity || mon.name) || "")
+}
+
+function indexByKey(monitors, key) {
+  for (var i = 0; i < (monitors || []).length; i++) {
+    if (monitorKey(monitors[i]) === key) return i
+  }
+  return -1
+}
+
+function sameValue(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+// Adopt fresh compositor metadata while retaining only fields the user changed
+// on each output. This keeps monitor drafts independent across refreshes and
+// topology/order changes.
+function reconcileDraft(original, draft, incoming) {
+  var confirmed = clone(incoming || [])
+  var visual = clone(confirmed)
+  for (var i = 0; i < visual.length; i++) {
+    var key = monitorKey(visual[i])
+    var oldIndex = indexByKey(original, key)
+    var draftIndex = indexByKey(draft, key)
+    if (oldIndex < 0 || draftIndex < 0) continue
+
+    var before = applyPayload([original[oldIndex]]).monitors[0]
+    var edited = applyPayload([draft[draftIndex]]).monitors[0]
+    var target = visual[i]
+    var fields = Object.keys(edited)
+    var geometryChanged = false
+    for (var j = 0; j < fields.length; j++) {
+      var field = fields[j]
+      if (field === "name" || field === "description" || field === "identity") continue
+      if (!sameValue(before[field], edited[field])) {
+        target[field] = edited[field]
+        if (field === "mode" || field === "scale" || field === "transform")
+          geometryChanged = true
+      }
+    }
+    if (geometryChanged) {
+      var dim = sizeFromMode(target.mode)
+      if (dim.width) target.width = dim.width
+      if (dim.height) target.height = dim.height
+      if (target.mode && String(target.mode).indexOf("@") >= 0)
+        target.refresh = parseFloat(String(target.mode).split("@")[1])
+      applyLogicalSize(target)
+    }
+  }
+  return {
+    original: confirmed,
+    draft: visual,
+    dirty: !sameLayout(confirmed, visual)
+  }
+}
+
+function confirmedDraft(monitors) {
+  var state = clone(monitors || [])
+  return { original: clone(state), draft: clone(state), dirty: false }
+}
+
+function discardedDraft(original) {
+  var state = clone(original || [])
+  return { original: clone(state), draft: clone(state), dirty: false }
+}
+
+function validLayout(monitors) {
+  var enabled = 0
+  for (var i = 0; i < (monitors || []).length; i++) {
+    var mon = monitors[i]
+    if (!mon.enabled) continue
+    enabled++
+    if (mon.mirror) continue
+    var modes = refreshesFor(mon, resolutionOf(mon.mode))
+    // display-ctl permits keeping a display's current mode when the driver
+    // returns no mode list; match that backend exception here.
+    if (!modes.length) continue
+    var found = false
+    for (var j = 0; j < modes.length; j++) {
+      if (modes[j].id === mon.mode) { found = true; break }
+    }
+    if (!found) return false
+  }
+  return enabled > 0
+}
+
 function resolutionOf(mode) {
   var m = String(mode || "").split("@")[0]
   return m
@@ -890,10 +993,21 @@ function monitorTopologyKey(monitors) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    refreshOptions: refreshOptions,
+    resolutionOptions: resolutionOptions,
+    refreshesFor: refreshesFor,
+    resolutionOf: resolutionOf,
+    logicalW: logicalW,
+    logicalH: logicalH,
     clone: clone,
     snapMove: snapMove,
     normalizeOrigin: normalizeOrigin,
     applyPayload: applyPayload,
+    sameLayout: sameLayout,
+    reconcileDraft: reconcileDraft,
+    confirmedDraft: confirmedDraft,
+    discardedDraft: discardedDraft,
+    validLayout: validLayout,
     pickMode: pickMode,
     heroStatus: heroStatus,
     hdrModeOf: hdrModeOf,

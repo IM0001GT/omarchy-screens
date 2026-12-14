@@ -3906,7 +3906,54 @@ def emit_error(error, code, extra=None):
         data.update(extra)
     msg = data["error"].get("message") if isinstance(data["error"], dict) else str(data["error"])
     print(msg, file=sys.stderr)
+    _call_note["error"] = data["error"].get("code", "") if isinstance(data["error"], dict) else "error"
     return emit(data, code)
+
+
+# One line per command that can change something, so a report like "the
+# display did not take the mode" or "the panel froze" can be checked against
+# what display-ctl was asked, how long it took, and why it refused. Read-only
+# commands (state, inspect, plan) are not logged: they must not write.
+LOGGED_COMMANDS = {"apply", "confirm", "revert", "revert-if-due", "consent", "release",
+                   "watch", "profile", "enable", "unmirror", "scale", "restore-original"}
+CALL_LOG_MAX = 256 * 1024
+_call_note = {"error": ""}
+
+
+def call_log_path():
+    return os.path.join(BACKUP_DIR, "ctl.log")
+
+
+def log_call(argv, rc, started):
+    cmd = argv[0] if argv else ""
+    if cmd not in LOGGED_COMMANDS or not os.path.isdir(BACKUP_DIR):
+        return
+    if cmd == "revert-if-due" and rc == 0 and not _call_note["error"] and time.time() - started < 0.05:
+        return  # the shell's timer polling with nothing to do
+    entry = {
+        "at": round(started, 3),
+        "cmd": cmd,
+        "sub": argv[1] if len(argv) > 1 and not argv[1].startswith("{") else "",
+        "rc": rc,
+        "ms": int((time.time() - started) * 1000),
+        "error": _call_note["error"],
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+    }
+    path = call_log_path()
+    try:
+        if os.path.getsize(path) > CALL_LOG_MAX:
+            with open(path, encoding="utf-8") as fh:
+                tail = fh.read()[-CALL_LOG_MAX // 2:]
+            write_private_file(path, tail[tail.find("\n") + 1:])
+    except OSError:
+        pass
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | _nofollow_flag(), 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
 
 
 def process_named(name):
@@ -5031,6 +5078,23 @@ def runtime_lua(new_block, monitors):
             name = clean_connector(mon.get("name"))
             if name:
                 lines.append("hl.monitor({ output = %s, disabled = true })" % lua_str(name))
+        elif mon.get("enabled", True):
+            # Hyprland 0.56.2 merges runtime eval rules with the prior rule for
+            # that selector. Omitting disabled here inherits true after an
+            # earlier eval disabled the output, despite eval returning "ok".
+            selectors = [clean_connector(mon.get("name")),
+                         "desc:" + clean_desc(mon.get("description") or "")]
+            for selector in selectors:
+                if not selector or selector == "desc:":
+                    continue
+                marker = 'hl.monitor({ output = %s,' % lua_str(selector)
+                for i, line in enumerate(lines):
+                    if line.startswith(marker):
+                        lines[i] = line.replace(marker, marker + " disabled = false,", 1)
+                        break
+                else:
+                    continue
+                break
     return "\n".join(lines) + "\n"
 
 
@@ -6420,4 +6484,10 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    _started = time.time()
+    _rc = 1
+    try:
+        _rc = main(sys.argv[1:])
+    finally:
+        log_call(sys.argv[1:], _rc, _started)
+    sys.exit(_rc)

@@ -6,7 +6,7 @@
   "author": "IM0001GT",
   "license": "MIT",
   "homepage": "https://github.com/IM0001GT/omarchy-screens",
-  "description": "Snap-to-edge monitor layout with brightness, text size, HDR, VRR, hardware-aware profiles, optional bar dim, and workspace names and icons",
+  "description": "Display, extended: brightness, text size and scale as in Omarchy's Display panel, plus a snap-to-edge monitor layout with resolution, refresh rate, rotation, HDR, VRR and hardware-aware profiles, tried live with Keep or Revert.",
   "kinds": [
     "bar-widget",
     "service"
@@ -16,10 +16,13 @@
     "service": "Service.qml"
   },
   "barWidget": {
-    "displayName": "Screens",
-    "description": "Arrange monitors with snap, then set brightness, text size, refresh, HDR, and VRR. Optionally dim the bar. Right-click a workspace number to name it or pick an icon.",
+    "displayName": "Display",
+    "description": "Omarchy's Display panel with monitor layout, resolution and refresh rate, applied live with Keep or Revert.",
     "category": "Hardware",
     "defaultSection": "right",
     "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.monitor"
   }
 }

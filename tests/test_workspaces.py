@@ -472,6 +472,7 @@ class StockBackups(unittest.TestCase):
         self.ctl = load_ctl()
         self.tmp = tempfile.mkdtemp()
         self.ctl.BACKUP_DIR = os.path.join(self.tmp, "state")
+        self.ctl.PROFILES_PATH = os.path.join(self.ctl.BACKUP_DIR, "profiles.json")
         self.ctl.ORIGINAL_BACKUP = os.path.join(self.ctl.BACKUP_DIR, "original-monitors.lua")
         self.ctl.MONITORS_LUA = os.path.join(self.tmp, "hypr", "monitors.lua")
         self.ctl.BINDINGS_LUA = os.path.join(self.tmp, "hypr", "bindings.lua")

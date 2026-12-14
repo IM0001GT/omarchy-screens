@@ -25,7 +25,13 @@ Panel {
   readonly property string screenFont: Model.barFontFamily(root.bar, Style.font.family)
 
   property var monitors: []
+  property bool syncingForm: false
+  onMonitorsChanged: root.suppressFormChanges()
   property int selectedIndex: 0
+  onSelectedIndexChanged: {
+    root.suppressFormChanges()
+    if (root.opened) root.refreshBrightness()
+  }
   property bool applying: false
   property bool dragging: false
   property int dragIndex: -1
@@ -63,6 +69,8 @@ Panel {
   property var safetyWarnings: []
   property bool consentPending: false
   property bool applyGotJson: false
+  readonly property bool needsConsent: !!(root.safetyError && root.safetyError.code === "consent_required"
+    && root.safetyPlan && !root.safetyPlan.blocked)
   property var scaleKeys: ({ status: "" })
   property bool hdrTuning: false
   property bool barCareOpen: false
@@ -100,6 +108,8 @@ Panel {
   property int revertLeft: 20
   onRevertLeftChanged: if (root.careService) root.careService.revertLeft = root.revertLeft
   property var liveMonitors: []
+  property var previewMonitors: []
+  property string layoutTransaction: "idle"
   property int liveTextPx: 12
   readonly property var textSizeStops: [9, 10, 11, 12, 14, 16, 20]
 
@@ -113,6 +123,8 @@ Panel {
     return n
   }
   readonly property int disabledCount: Math.max(0, monitors.length - enabledCount)
+  readonly property bool canApply: root.layoutDirty && !root.pendingConfirm
+    && !root.applying && Model.validLayout(root.monitors)
   readonly property var scalePresets: ["1", "1.25", "1.33", "1.5", "2"]
   readonly property var rotateOptions: [
     { value: "0", label: "Landscape" },
@@ -234,6 +246,7 @@ Panel {
 
   function refreshBrightness() {
     if (setBrightnessProc.running) return
+    var brightnessSlider = root.panelPart("brightnessSlider")
     if (brightnessSlider && brightnessSlider.dragging) return
     var name = root.brightnessMonitor()
     if (!name) {
@@ -294,6 +307,7 @@ Panel {
 
   function refreshNightlight() {
     if (setNightlightProc.running) return
+    var nightlightSlider = root.panelPart("nightlightSlider")
     if (nightlightSlider && nightlightSlider.dragging) return
     if (!nightlightProbeProc.running) nightlightProbeProc.running = true
   }
@@ -362,9 +376,34 @@ Panel {
     mutateSelected(function(m) { m.textPx = stop })
   }
 
-  function captureLive(list) {
-    root.liveMonitors = Model.clone(list || root.monitors)
+  function updateLayoutDirty() {
+    root.layoutDirty = !!(root.liveMonitors && root.liveMonitors.length
+      && !Model.sameLayout(root.liveMonitors, root.monitors))
+  }
+
+  function suppressFormChanges() {
+    root.syncingForm = true
+    formSyncRelease.restart()
+  }
+
+  function acceptLayoutState(list) {
+    var accepted = Model.confirmedDraft(list || [])
+    root.liveMonitors = accepted.original
+    root.monitors = accepted.draft
+    root.layoutDirty = false
+    root.previewMonitors = []
+    root.pendingConfirm = false
+    root.layoutTransaction = "idle"
     root.liveTextPx = Style.font.baseSize
+    revertTick.stop()
+    root.writePanelState(true, false, 0)
+  }
+
+  function mergeIncomingLayout(list) {
+    var merged = Model.reconcileDraft(root.liveMonitors, root.monitors, list || [])
+    root.liveMonitors = merged.original
+    root.monitors = merged.draft
+    root.layoutDirty = merged.dirty
   }
 
   function applyPendingTextSize() {
@@ -388,9 +427,10 @@ Panel {
       root.revertLayout()
       return
     }
-    if (root.liveMonitors && root.liveMonitors.length)
-      root.monitors = Model.clone(root.liveMonitors)
-    root.layoutDirty = false
+    var discarded = Model.discardedDraft(root.liveMonitors)
+    root.liveMonitors = discarded.original
+    root.monitors = discarded.draft
+    root.layoutDirty = discarded.dirty
     root.textSizePreviewIndex = -1
   }
 
@@ -407,13 +447,39 @@ Panel {
       keepName = root.selected.name || ""
     }
     var list = (data && data.monitors) ? Model.clone(data.monitors) : []
-    // The countdown is the preview. A refresh still carries the layout from
-    // before Apply, and copying it in would put HDR, color, and text size back
-    // before Keep or Revert.
-    if (root.pendingConfirm && root.monitors && root.monitors.length)
-      list = root.monitors
-    else
-      root.monitors = list
+    var hasPreview = !!(data && data.pendingRevert && data.transaction === "pending")
+    var finished = !!(data && (data.transaction === "kept" || data.transaction === "reverted"
+      || data.transaction === "expired" || data.transaction === "discarded"
+      || data.transaction === "nothing"))
+    if (finished) {
+      root.acceptLayoutState(list)
+    } else if (data && data.error) {
+      // A refused preview is back on the live layout. Keep the user's draft,
+      // but rebase it on the compositor state returned with the error.
+      root.mergeIncomingLayout(list)
+      root.previewMonitors = []
+      root.layoutTransaction = "idle"
+    } else if (root.layoutTransaction === "external-finish") {
+      // The independent watchdog completed a rollback while this panel was
+      // not driving a Revert request. The returned compositor snapshot is now
+      // both the confirmed state and the visible draft.
+      root.acceptLayoutState(list)
+    } else if (hasPreview) {
+      // A profile can start its own preview. Keep the last confirmed baseline
+      // while showing the proposed layout, just like an Apply from this panel.
+      if (!root.pendingConfirm) {
+        root.monitors = Model.clone(list)
+        root.previewMonitors = Model.clone(root.monitors)
+        root.updateLayoutDirty()
+      }
+      root.layoutTransaction = "preview"
+    } else if (root.pendingConfirm) {
+      // Ignore ordinary Hyprland events during Keep/Revert. Their command
+      // response will settle the draft against the state actually adopted.
+    } else {
+      // Refresh event metadata and ordering without losing edits on any output.
+      root.mergeIncomingLayout(list)
+    }
     root.profiles = (data && data.profiles) ? data.profiles : []
     root.activeProfile = (data && data.active) ? String(data.active) : ""
     root.autoSwitch = !data || data.autoSwitch !== false
@@ -461,8 +527,6 @@ Panel {
     } else if (root.selectedIndex >= list.length) {
       root.selectedIndex = Math.max(0, list.length - 1)
     }
-    if (!root.layoutDirty && !root.pendingConfirm)
-      root.captureLive(list)
     var key = (data && data.connectedKey) ? String(data.connectedKey) : ""
     var prev = root.lastKey
     if (key) root.lastKey = key
@@ -473,14 +537,15 @@ Panel {
   }
 
   function mutateSelected(fn) {
-    if (!root.selected) return
+    if (!root.selected || root.syncingForm) return
     var next = Model.clone(root.monitors)
     fn(next[root.selectedIndex], next, root.selectedIndex)
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
   }
 
   function applyNow(preview) {
+    if (preview && !root.canApply) return
     if (applyProc.running) {
       root.applying = true
       return
@@ -495,6 +560,8 @@ Panel {
       : [root.ctl, "apply", payload]
     root.applying = true
     if (preview) {
+      root.previewMonitors = Model.clone(root.monitors)
+      root.layoutTransaction = "applying"
       root.pendingConfirm = true
       root.revertLeft = 20
       revertTick.restart()
@@ -603,9 +670,13 @@ Panel {
     // One widget runs per bar, and each used to keep its own 20s countdown.
     // Keep only stopped the bar you clicked, so another bar later restored
     // the text size from its stale pre-Apply value.
-    if (!pending && root.pendingConfirm && !root.isPanelOwner()) {
+    if (!pending && root.pendingConfirm && root.layoutTransaction === "preview") {
+      // The owning bar finished Keep/Revert, or its watchdog expired. Every
+      // other bar reconciles from display-ctl's now-authoritative snapshot.
       revertTick.stop()
       root.pendingConfirm = false
+      root.layoutTransaction = "external-finish"
+      if (!stateProc.running) stateProc.running = true
     }
     if (pending) {
       root.pendingConfirm = true
@@ -663,6 +734,8 @@ Panel {
       if (root.pendingConfirm && !data.pendingRevert) {
         revertTick.stop()
         root.pendingConfirm = false
+        root.previewMonitors = []
+        root.layoutTransaction = "idle"
         root.writePanelState(true, false, 0)
         // applyDraft sets the text size before display-ctl answers; a
         // refused or undone Apply puts the previous size back too.
@@ -727,26 +800,24 @@ Panel {
   }
 
   function applyDraft() {
+    if (!root.canApply) return
     applyNow(true)
     root.applyPendingTextSize()
   }
 
   function keepLayout() {
+    if (!root.pendingConfirm || root.applying) return
     revertTick.stop()
-    root.pendingConfirm = false
-    root.layoutDirty = false
-    root.captureLive(root.monitors)
-    root.writePanelState(true, false, 0)
+    root.layoutTransaction = "keeping"
+    root.applying = true
     keepProc.command = [root.ctl, "confirm"]
     if (!keepProc.running) keepProc.running = true
   }
 
   function revertLayout() {
+    if (root.applying) return
     revertTick.stop()
-    root.pendingConfirm = false
-    root.layoutDirty = false
-    if (root.liveMonitors && root.liveMonitors.length)
-      root.monitors = Model.clone(root.liveMonitors)
+    root.layoutTransaction = "reverting"
     root.restoreLiveTextSize()
     if (revertProc.running) return
     revertProc.command = [root.ctl, "revert"]
@@ -781,7 +852,7 @@ Panel {
 
   function setScale(scale, reveal) {
     root.resizeSelected(function(m) { m.scale = Math.round(Number(scale) * 100) / 100 })
-    if (reveal) Qt.callLater(function() { root.revealItem(scaleSection) })
+    if (reveal) Qt.callLater(function() { root.revealItem(root.panelPart("scaleSection")) })
   }
 
   function setTransform(value) {
@@ -822,7 +893,10 @@ Panel {
       if (m.minLuminance === undefined || Number(m.minLuminance) < 0)
         m.minLuminance = 0
     })
-    if (n > 0) Qt.callLater(function() { root.revealItem(hdrTuneSection.visible ? hdrTuneSection : hdrRow) })
+    if (n > 0) Qt.callLater(function() {
+      var hdrTuneSection = root.panelPart("hdrTuneSection")
+      root.revealItem(hdrTuneSection && hdrTuneSection.visible ? hdrTuneSection : root.panelPart("hdrRow"))
+    })
   }
 
   function setBitdepth(value) {
@@ -845,11 +919,11 @@ Panel {
   }
 
   function setSdrSaturation(value) {
-    if (!root.selected) return
+    if (!root.selected || root.syncingForm) return
     var next = Model.clone(root.monitors)
     next[root.selectedIndex].sdrSaturation = Math.max(0.5, Math.min(2.0, Math.round(Number(value) * 20) / 20))
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
   }
 
   function setSdrEotf(value) {
@@ -857,30 +931,38 @@ Panel {
   }
 
   function setSdrMin(value, apply) {
-    if (!root.selected) return
+    if (!root.selected || root.syncingForm) return
     var next = Model.clone(root.monitors)
     next[root.selectedIndex].sdrMinLuminance = Math.max(0, Math.min(0.2, Number(value)))
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
   }
 
   function setSdrMax(value, apply) {
-    if (!root.selected) return
+    if (!root.selected || root.syncingForm) return
     var next = Model.clone(root.monitors)
     next[root.selectedIndex].sdrMaxLuminance = Math.max(40, Math.min(400, Math.round(Number(value))))
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
   }
 
   function setSdrBrightness(value, apply) {
-    if (!root.selected) return
+    if (!root.selected || root.syncingForm) return
     var next = Model.clone(root.monitors)
     next[root.selectedIndex].sdrBrightness = Math.max(0.8, Math.min(2.0, Math.round(Number(value) * 20) / 20))
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
+  }
+
+  // The panel's content is built the first time it opens (panelContent),
+  // so the parts of it that code out here reaches are null until then.
+  function panelPart(name) {
+    var content = panelContent.item
+    return content ? content[name] : null
   }
 
   function revealItem(item) {
+    var panelFlick = root.panelPart("panelFlick")
     if (!item || !panelFlick) return
     if (panelFlick.contentHeight <= panelFlick.height) return
     var y = item.mapToItem(panelFlick.contentItem, 0, 0).y
@@ -934,7 +1016,7 @@ Panel {
     var next = Model.clone(root.monitors)
     next[index].enabled = true
     root.monitors = next
-    root.layoutDirty = true
+    root.updateLayoutDirty()
   }
 
   function setMirror(name) {
@@ -963,6 +1045,7 @@ Panel {
     root.namingProfile = true
     if (!root.profileName) root.profileName = root.activeProfile
     Qt.callLater(function() {
+      var profileNameField = root.panelPart("profileNameField")
       if (profileNameField) profileNameField.forceActiveFocus()
     })
   }
@@ -1206,8 +1289,6 @@ Panel {
     else if (root.layoutDirty) root.undoDraft()
   }
 
-  onSelectedIndexChanged: if (root.opened) root.refreshBrightness()
-
   readonly property int screenCount: Quickshell.screens ? Quickshell.screens.length : 0
   onScreenCountChanged: {
     if (root.stickyPanel || root.pendingConfirm) {
@@ -1234,6 +1315,36 @@ Panel {
       root.startResumeRetry()
       if (remapOwner) Qt.callLater(root.remountPanel)
     }
+  }
+
+  // The calls Omarchy makes to its Display panel (Super+Ctrl+D, the shortcuts
+  // menu, scripts) reach this plugin while it stands in for Display.
+  IpcHandler {
+    enabled: root.isFocusedBar
+    target: "omarchy.monitor"
+    function brightness(percent: string): string {
+      root.setBrightness(Number(percent))
+      return "got " + root.pendingBrightnessPercent
+    }
+    function state(): string {
+      var displays = []
+      for (var i = 0; i < root.monitors.length; i++) {
+        var m = root.monitors[i]
+        displays.push({ name: m.name, enabled: m.enabled !== false, width: m.width, height: m.height })
+      }
+      return JSON.stringify({
+        brightness: root.brightnessPercent,
+        brightnessAvailable: root.brightnessAvailable,
+        focusedMonitor: root.brightnessMonitor(),
+        scale: root.selected ? String(root.selected.scale) : "",
+        displays: displays
+      })
+    }
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
   }
 
   IpcHandler {
@@ -1300,6 +1411,12 @@ Panel {
       }
       root.forceShowPanel()
     }
+  }
+
+  Timer {
+    id: formSyncRelease
+    interval: 0
+    onTriggered: root.syncingForm = false
   }
 
   Timer {
@@ -1407,6 +1524,10 @@ Panel {
         catch (e) { root.refresh() }
       }
     }
+    onExited: function(code) {
+      root.applying = false
+      if (code !== 0) root.refresh()
+    }
   }
 
   Process {
@@ -1414,6 +1535,7 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        var brightnessSlider = root.panelPart("brightnessSlider")
         if (brightnessSlider && brightnessSlider.dragging) return
         var line = String(text || "").trim().split("\n")[0]
         var n = parseInt(line, 10)
@@ -1500,6 +1622,7 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        var nightlightSlider = root.panelPart("nightlightSlider")
         if (nightlightSlider && nightlightSlider.dragging) return
         try {
           var data = JSON.parse(text || "{}")
@@ -1550,19 +1673,31 @@ Panel {
     }
   }
 
+  // Screens stands in for Omarchy's Display (manifest omarchy.clonedFrom), so
+  // the button looks and scrolls like Display's: same glyph, and the wheel
+  // steps the brightness with the shell's OSD.
+  property real wheelAccumulator: 0
+
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰕴"
-    iconComponent: Component {
-      ScreenMark {
-        implicitWidth: button.fontSize
-        implicitHeight: button.fontSize
-        foreground: button.foreground
-      }
-    }
+    text: Quickshell.screens.length > 1 ? "󰍺" : "󰍹"
+    tooltipText: "Display"
     onPressed: function(b) { root.toggle() }
+    onWheelMoved: function(delta) {
+      if (!root.brightnessAvailable) return
+      var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
+      root.wheelAccumulator = wheel.remainder
+      if (wheel.steps === 0) return
+      root.setBrightness(root.brightnessPercent + wheel.steps * 5)
+      root.showBrightnessOsd(root.brightnessPercent)
+    }
+  }
+
+  function showBrightnessOsd(percent) {
+    if (!root.bar || !root.bar.shell) return
+    root.bar.shell.summon("omarchy.osd", JSON.stringify({ icon: "brightness", value: percent }))
   }
 
   KeyboardPanel {
@@ -1571,12 +1706,45 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panelContent.item
     contentWidth: panel.fittedContentWidth(Style.space(480))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight)
+    contentHeight: panel.fittedContentHeight(panelContent.item ? panelContent.item.implicitHeight : 0)
+    onOpenChanged: if (open) panelContent.built = true
+
+    // Built the first time the panel opens, then kept, instead of on every
+    // monitor at shell start: a built panel re-evaluates all of its bindings
+    // on each theme change, even while closed. A latched Loader rather than
+    // KeyboardPanel's `content` (Omarchy 4.5+) so older shells keep working.
+    Loader {
+      id: panelContent
+      property bool built: false
+      anchors.fill: parent
+      focus: true
+      active: built || panel.open
+      sourceComponent: panelBody
+      onLoaded: {
+        // KeyboardPanel may have looked for focusTarget before this opening
+        // built it, so hand the keys over here as well.
+        if (panel.open) Qt.callLater(function() {
+          if (panel.open && panelContent.item) panelContent.item.forceActiveFocus()
+        })
+      }
+    }
+  }
+
+  Component {
+    id: panelBody
 
     PanelKeyCatcher {
       id: keyCatcher
+      property alias panelFlick: panelFlick
+      property alias brightnessSlider: brightnessSlider
+      property alias nightlightSlider: nightlightSlider
+      property alias scaleSection: scaleSection
+      property alias hdrRow: hdrRow
+      property alias hdrTuneSection: hdrTuneSection
+      property alias profileNameField: profileNameField
+      implicitHeight: panelColumn.implicitHeight
       anchors.fill: parent
       blocked: {
         var win = panel.QsWindow ? panel.QsWindow.window : null
@@ -1790,7 +1958,7 @@ Panel {
               spacing: Style.space(2)
 
               Text {
-                text: "Screens"
+                text: "Display"
                 color: root.screenFg
                 font.family: root.screenFont
                 font.pixelSize: Style.font.title
@@ -1849,6 +2017,9 @@ Panel {
           }
 
           Item {
+            // Pixel Care (bar dimming) is outside this fork's scope; the row
+            // only shows for someone who already turned it on, so they can turn it off.
+            visible: root.barCareOpen || !!(root.barCare && root.barCare.enabled)
             width: parent.width
             implicitHeight: Math.max(pixelCareLabel.implicitHeight, pixelCareBtn.implicitHeight)
 
@@ -2444,7 +2615,7 @@ Panel {
                   root.guideX = null
                   root.guideY = null
                   root.monitors = Model.normalizeOrigin(Model.clone(root.monitors))
-                  root.layoutDirty = true
+                  root.updateLayoutDirty()
                 }
               }
 
@@ -2453,6 +2624,9 @@ Panel {
           }
 
           Text {
+            // Workspace names and icons need the Screens workspace widget,
+            // which this fork does not install; Omarchy's own widget is in use.
+            visible: root.manageWorkspaces
             width: parent.width
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
@@ -3252,7 +3426,7 @@ Panel {
 
       Rectangle {
         id: applyDock
-        visible: root.layoutDirty || root.pendingConfirm
+        visible: root.layoutDirty || root.pendingConfirm || !!root.safetyError
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -3276,12 +3450,19 @@ Panel {
           anchors.bottomMargin: Style.space(8)
           spacing: Style.space(6)
 
+          // A refused or undone Apply is reported here, next to the button the
+          // user just pressed, not only in the banner at the top of the panel.
           Text {
             width: parent.width
             wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
             text: root.pendingConfirm
               ? ("Keep this layout? Reverting in " + root.revertLeft + "s")
-              : "Apply to preview on the displays. Undo throws the panel changes away."
+              : (root.safetyError
+                ? (root.needsConsent
+                  ? "Screens has not been allowed to edit monitors.lua yet. Allow it to try this layout; nothing is saved until Keep."
+                  : root.safetyText())
+                : "Apply to preview on the displays. Undo throws the panel changes away.")
             color: root.screenFg
             font.family: root.screenFont
             font.pixelSize: Style.font.caption
@@ -3292,14 +3473,27 @@ Panel {
             spacing: Style.space(8)
 
             Button {
-              visible: !root.pendingConfirm
+              visible: !root.pendingConfirm && root.needsConsent
+              width: (parent.width - parent.spacing) / 2
+              text: "Allow and apply"
+              fontSize: Style.font.caption
+              fontFamily: root.screenFont
+              foreground: root.screenFg
+              bordered: true
+              active: true
+              tooltipText: "Let Screens keep its own block at the end of monitors.lua, then try this layout live. Your lines stay as they are."
+              onClicked: root.allowAndApply()
+            }
+
+            Button {
+              visible: !root.pendingConfirm && !root.needsConsent
               width: (parent.width - parent.spacing) / 2
               text: "Apply"
               fontSize: Style.font.caption
               fontFamily: root.screenFont
               foreground: root.screenFg
               bordered: true
-              active: true
+              active: root.canApply
               tooltipText: "Preview on the displays. Reverts in 20 seconds unless you Keep."
               onClicked: root.applyDraft()
             }
@@ -3342,7 +3536,7 @@ Panel {
         }
       }
     }
-    }
+  }
 
   Loader {
     active: root.identifying && !!root.identifyScreen
