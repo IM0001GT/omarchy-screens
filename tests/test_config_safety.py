@@ -169,6 +169,17 @@ class BoundedWrites(Sandbox):
         self.assertIn("", self.ctl.lua_syntax_error("hl.monitor({ output = \"x\" })\n") or "")
         self.assertTrue(self.ctl.lua_syntax_error("hl.monitor({ output = \n"))
 
+    def test_lua_str_round_trips_hostile_text(self):
+        hostile = 'desc:Evil"\n}) os.execute("x") --\\\r\0end'
+        literal = self.ctl.lua_str(hostile)
+        self.assertNotIn("\n", literal)
+        lua = shutil.which("lua") or shutil.which("lua5.4")
+        if not lua:
+            self.skipTest("lua not installed")
+        out = subprocess.run([lua, "-e", "io.write(%s)" % literal],
+                             capture_output=True, check=True).stdout
+        self.assertEqual(out, hostile.encode())
+
 
 class Lock(Sandbox):
     def test_busy_lock_refuses_instead_of_racing(self):

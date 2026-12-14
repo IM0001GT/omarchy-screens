@@ -128,7 +128,10 @@ def hypr_json(args):
 
 
 def lua_str(value):
-    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    # Escape control bytes too: a newline in an EDID description must not end
+    # the string (luac, the syntax net, is not an Omarchy dependency).
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + re.sub(r"[\x00-\x1f\x7f]", lambda m: "\\%03d" % ord(m.group()), text) + '"'
 
 
 def refresh_label(hz):
