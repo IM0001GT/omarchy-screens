@@ -252,8 +252,8 @@ BarWidget {
   }
 
   ShellIpc {
-    target: "im0001gt.screens.workspaces"
-    function refresh(): void { root.refresh() }
+    target: "omarchy.workspaces"
+    function refresh(): void { root.broadcast("refresh") }
   }
 
   Component.onCompleted: root.refresh()
